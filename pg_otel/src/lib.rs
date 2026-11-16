@@ -10,9 +10,9 @@ mod otlp;
 mod shmem;
 mod tracing;
 
-pub(crate) use prost::bytes::BytesMut;
-
 use pgrx::pg_sys;
+use prost::bytes::BytesMut;
+type Str<'a> = std::borrow::Cow<'a, str>;
 
 const PG_OTEL_LIBRARY: &str = env!("CARGO_PKG_NAME");
 const PG_OTEL_VERSION: &str = env!("CARGO_PKG_VERSION");
