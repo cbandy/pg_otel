@@ -65,4 +65,4 @@ As a result:
 * The prototype is officially accepted as the permanent implementation of `pg_otel`.
 * All legacy C implementation files, PGXS Makefiles, and Perl/Docker test suites are decommissioned and removed.
 * Supported PostgreSQL versions are standardized to **PostgreSQL 15 through 19** via `pgrx`, officially retiring legacy PostgreSQL 11–14 support for `pg_otel`.
-  *(Note: `sequencing` retains tests for PostgreSQL 13 and 14 for historical reference).*
+  *(Note: `behavior`, formerly `sequencing`, retains tests for PostgreSQL 13 and 14 for historical reference).*

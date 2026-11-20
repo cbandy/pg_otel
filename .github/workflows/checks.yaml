@@ -63,7 +63,7 @@ jobs:
       - name: Gather versions
         id: versions
         run: |
-          cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "pgrx") | "pgrx=\(.version)"' >> "${GITHUB_OUTPUT}"
+          cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "pgrx") | "pgrx=\(.version)"' | tee -a "${GITHUB_OUTPUT}"
 
       - name: Cache cargo-pgrx
         uses: actions/cache@v6
@@ -72,6 +72,7 @@ jobs:
           path: ~/.cargo/bin/cargo-pgrx
           key: cargo-pgrx-${{ runner.arch }}-${{ steps.versions.outputs.pgrx }}
 
+      # A cache miss here is rare, but when it happens, matrix jobs race to build in parallel.
       - name: Install cargo-pgrx
         if: steps.cache-pgrx.outputs.cache-hit != 'true'
         run: cargo install --locked cargo-pgrx --version '${{ steps.versions.outputs.pgrx }}'
@@ -79,11 +80,11 @@ jobs:
       - name: Initialize pgrx
         run: cargo pgrx init '--pg${{ matrix.postgresql }}=/usr/lib/postgresql/${{ matrix.postgresql }}/bin/pg_config'
 
-      - name: Run sequencing tests
+      - name: Run behavior characterization tests
         run: |
           source <(cargo llvm-cov show-env --sh)
           cargo llvm-cov clean --workspace
-          cargo pgrx test 'pg${{ matrix.postgresql }}' -p sequencing
+          cargo pgrx test 'pg${{ matrix.postgresql }}' -p behavior
 
       - name: Run pg_otel tests
         run: |

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-//! This shared library extension uses numerous Postgres hooks to document when they are called and
-//! in what situations.
+//! Characterization tests for PostgreSQL runtime behavior.
+//!
+//! These tests document what PostgreSQL actually does across versions: hook invocation order,
+//! statement offsets, transaction state predicates, and runtime globals. `pg_otel` relies on the
+//! behavior identified here.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -23,7 +26,7 @@ static GUC_TRACE_FILE: pgrx::guc::GucSetting<Option<ffi::CString>> =
 #[pgrx::pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     pgrx::guc::GucRegistry::define_string_guc(
-        c"sequencing.trace_file",
+        c"behavior.trace_file",
         c"",
         c"",
         &GUC_TRACE_FILE,
@@ -627,9 +630,8 @@ pub mod pg_test {
 
     #[must_use]
     pub fn postgresql_conf_options() -> Vec<&'static str> {
-        let preload = format!("shared_preload_libraries = '{}'", "sequencing");
         vec![
-            Box::leak(preload.into_boxed_str()),
+            "shared_preload_libraries = 'behavior'",
             "log_statement = 'all'",
             "max_prepared_transactions = 5",
         ]
