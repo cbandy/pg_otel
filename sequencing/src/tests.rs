@@ -4,6 +4,7 @@ use pgrx::pg_sys;
 use std::{ffi, fs, path};
 
 mod cursors;
+mod debug_query_string;
 mod dml;
 mod errors;
 mod explain;
@@ -29,6 +30,7 @@ struct TraceRow {
     tx_state: &'static str,
     tx_block: &'static str,
     tx_aborted: &'static str,
+    dqs: &'static str,
     details: &'static str,
 }
 
@@ -45,7 +47,7 @@ fn read_trace_rows(filename: &str) -> Vec<TraceRow> {
     content
         .lines()
         .filter_map(|line| {
-            let mut parts = line.splitn(8, '\t');
+            let mut parts = line.splitn(9, '\t');
             let _pid = parts.next()?;
             let _seq = parts.next()?;
             Some(TraceRow {
@@ -54,6 +56,7 @@ fn read_trace_rows(filename: &str) -> Vec<TraceRow> {
                 tx_state: parts.next()?,
                 tx_block: parts.next()?,
                 tx_aborted: parts.next()?,
+                dqs: parts.next()?,
                 details: parts.next()?,
             })
         })

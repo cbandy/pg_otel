@@ -589,6 +589,14 @@ fn log_event(hook_name: &str, phase: &str, details: &str) {
     let tx_state = unsafe { pg_sys::IsTransactionState() };
     let tx_block = unsafe { pg_sys::IsTransactionBlock() };
     let tx_aborted = unsafe { pg_sys::IsAbortedTransactionBlockState() };
+    let dqs = unsafe {
+        let ptr = pg_sys::debug_query_string;
+        if ptr.is_null() {
+            String::new()
+        } else {
+            format!("{:?}", ffi::CStr::from_ptr(ptr).to_string_lossy().as_ref())
+        }
+    };
     let filename = GUC_TRACE_FILE
         .get()
         .as_deref()
@@ -604,7 +612,7 @@ fn log_event(hook_name: &str, phase: &str, details: &str) {
     {
         // Format the line first for an atomic write; `writeln!` does not.
         let line = format!(
-            "{pid}\t{next}\t{hook_name}\t{phase}\t{tx_state}\t{tx_block}\t{tx_aborted}\t{details}\n"
+            "{pid}\t{next}\t{hook_name}\t{phase}\t{tx_state}\t{tx_block}\t{tx_aborted}\t{dqs}\t{details}\n"
         );
         if let Ok(n) = file.write(line.as_bytes()) {
             assert_eq!(n, line.len());
