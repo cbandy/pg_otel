@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 
 [package]
-name = "sequencing"
+name = "behavior"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

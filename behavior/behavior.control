@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 
-comment = 'Document the execution of PostgreSQL hooks as tests'
+comment = 'Characterization tests for PostgreSQL runtime behavior'
 default_version = '@CARGO_VERSION@'
-module_pathname = '$libdir/sequencing'
+module_pathname = '$libdir/behavior'
 relocatable = false
 superuser = true
 trusted = false

@@ -102,9 +102,12 @@ Run tests with `cargo pgrx test`:
 cargo pgrx test pg15 -p pg_otel
 cargo pgrx test pg16 -p pg_otel
 
-# Run sequencing hook tests
-cargo pgrx test pg16 -p sequencing
+# Run PostgreSQL characterization tests
+cargo pgrx test pg16 -p behavior
 ```
+
+The `behavior` crate holds [characterization tests](https://en.wikipedia.org/wiki/Characterization_test)
+that detail PostgreSQL's runtime behavior.
 
 ### Running Locally
 

@@ -2,7 +2,7 @@
 
 [workspace]
 resolver = "3"
-members = ["pg_otel", "sequencing"]
+members = ["behavior", "pg_otel"]
 
 [workspace.package]
 version = "0.0.0"

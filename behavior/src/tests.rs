@@ -78,7 +78,7 @@ fn new_client(filename: &str) -> postgres::Client {
         "SELECT format('host=%L port=%L user=%L dbname=%L options=%L', \
                 split_part(current_setting('unix_socket_directories'), ',', 1), \
                 current_setting('port'), current_user, current_database(), \
-                format('-c sequencing.trace_file=%s.tsv', $1))",
+                format('-c behavior.trace_file=%s.tsv', $1))",
         &[filename.into()],
     )
     .expect("failed to generate connection string")
