@@ -71,7 +71,7 @@ pub extern "C-unwind" fn _PG_init() {
                 log_event(
                     "emit_log_hook",
                     "entry",
-                    &format!("elevel={} message={}", err.elevel, message),
+                    &format!("elevel={} message={:?}", err.elevel, message.as_ref()),
                 );
             }
             if let Some(next) = unsafe { HOOK_EMIT_LOG } {
@@ -586,6 +586,9 @@ fn log_event(hook_name: &str, phase: &str, details: &str) {
     let data = unsafe { ffi::CStr::from_ptr(pg_sys::DataDir) };
     let next = SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
     let pid = unsafe { pg_sys::MyProcPid };
+    let tx_state = unsafe { pg_sys::IsTransactionState() };
+    let tx_block = unsafe { pg_sys::IsTransactionBlock() };
+    let tx_aborted = unsafe { pg_sys::IsAbortedTransactionBlockState() };
     let filename = GUC_TRACE_FILE
         .get()
         .as_deref()
@@ -600,7 +603,9 @@ fn log_event(hook_name: &str, phase: &str, details: &str) {
         .open(&filepath)
     {
         // Format the line first for an atomic write; `writeln!` does not.
-        let line = format!("{pid}\t{next}\t{hook_name}\t{phase}\t{details}\n");
+        let line = format!(
+            "{pid}\t{next}\t{hook_name}\t{phase}\t{tx_state}\t{tx_block}\t{tx_aborted}\t{details}\n"
+        );
         if let Ok(n) = file.write(line.as_bytes()) {
             assert_eq!(n, line.len());
         }
