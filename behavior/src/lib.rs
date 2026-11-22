@@ -368,6 +368,32 @@ pub extern "C-unwind" fn _PG_init() {
         }
     }
 
+    static mut HOOK_FMGR: pg_sys::fmgr_hook_type = None;
+    unsafe {
+        HOOK_FMGR = pg_sys::fmgr_hook;
+        pg_sys::fmgr_hook = Some(fmgr_hook);
+
+        #[pgrx::pg_guard]
+        unsafe extern "C-unwind" fn fmgr_hook(
+            event: pg_sys::FmgrHookEventType::Type,
+            flinfo: *mut pg_sys::FmgrInfo,
+            arg: *mut pg_sys::Datum,
+        ) {
+            use pg_sys::FmgrHookEventType::*;
+            let phase = match event {
+                FHET_START => "START",
+                FHET_END => "END",
+                FHET_ABORT => "ABORT",
+                _ => "OTHER",
+            };
+            let details = unsafe { fmgr_details(flinfo) };
+            log_event("fmgr_hook", phase, &details);
+            if let Some(next) = unsafe { HOOK_FMGR } {
+                unsafe { pg_sys::ffi::pg_guard_ffi_boundary(|| next(event, flinfo, arg)) };
+            }
+        }
+    }
+
     static mut HOOK_PLANNER: pg_sys::planner_hook_type = None;
     unsafe {
         HOOK_PLANNER = pg_sys::planner_hook;
@@ -700,6 +726,17 @@ unsafe fn query_desc_offsets(query: *mut pg_sys::QueryDesc) -> String {
     );
     if !offsets.is_empty() {
         parts.push(offsets);
+    }
+    parts.join(" ")
+}
+
+unsafe fn fmgr_details(flinfo: *mut pg_sys::FmgrInfo) -> String {
+    let mut parts = vec![format!("flinfo={flinfo:p}")];
+    if let Some(info) = unsafe { flinfo.as_ref() } {
+        parts.push(format!("oid={}", u32::from(info.fn_oid)));
+    }
+    if let Some(param) = guc_string(&GUC_GUC_PARAM) {
+        parts.push(format!("param={param:?}"));
     }
     parts.join(" ")
 }

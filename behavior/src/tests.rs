@@ -8,6 +8,7 @@ mod debug_query_string;
 mod dml;
 mod errors;
 mod explain;
+mod fmgr;
 mod guc;
 mod parallel;
 mod prepared;
