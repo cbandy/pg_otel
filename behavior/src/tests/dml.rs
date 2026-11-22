@@ -225,4 +225,86 @@ mod tests {
 
         verify_that!(trace, container_eq(expected))
     }
+
+    #[pgrx::pg_test]
+    fn parallel_query_error_runs_parallel_abort_callback() -> Result<()> {
+        let filename = "parallel_query_error_runs_parallel_abort_callback";
+        let mut client = super::setup_test(filename);
+
+        client.simple_query(cfg_select! {
+            any(feature = "pg13", feature = "pg14", feature = "pg15") => {
+                "SET force_parallel_mode = regress; SET max_parallel_workers_per_gather = 1"
+            }
+            _ => {
+                "SET debug_parallel_query = regress; SET max_parallel_workers_per_gather = 1"
+            }
+        })?;
+
+        client.simple_query("CREATE TABLE t_par_err AS SELECT 0 AS value")?;
+        super::clear_trace(filename);
+
+        assert_that!(
+            client.simple_query("SELECT 1 / value FROM t_par_err"),
+            err(anything())
+        );
+        client.check_connection()?;
+
+        let rows = super::read_trace_rows(filename);
+        client.simple_query("DROP TABLE t_par_err")?;
+
+        let leader_pid = rows
+            .iter()
+            .find(|row| row.hook == "emit_log_hook")
+            .map(|row| row.pid)
+            .expect("leader emit_log_hook row");
+
+        let mut leader_events = Vec::new();
+        let mut worker_events = Vec::new();
+        for row in rows {
+            if row.pid == leader_pid {
+                leader_events.push((row.hook, row.phase));
+            } else {
+                worker_events.push((row.hook, row.phase));
+            }
+        }
+
+        verify_that!(
+            leader_events,
+            elements_are![
+                eq(&("emit_log_hook", "entry")), // LOG: statement
+                eq(&("post_parse_analyze_hook", "start")),
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("planner_hook", "start")),
+                eq(&("planner_hook", "end")),
+                eq(&("ExecutorStart_hook", "start")),
+                eq(&("ExecutorCheckPerms_hook", "start")),
+                eq(&("ExecutorCheckPerms_hook", "end")),
+                eq(&("ExecutorStart_hook", "end")),
+                eq(&("ExecutorRun_hook", "start")),
+                eq(&("emit_log_hook", "entry")), // ERROR: division by zero
+                eq(&("xact_callback", "ABORT")),
+            ]
+        )?;
+
+        let mut expected_worker = Vec::new();
+        #[cfg(any(
+            feature = "pg13",
+            feature = "pg14",
+            feature = "pg15",
+            feature = "pg16",
+            feature = "pg17"
+        ))]
+        expected_worker.extend([("xact_callback", "PRE_COMMIT"), ("xact_callback", "COMMIT")]);
+        expected_worker.extend([
+            ("ExecutorStart_hook", "start"),
+            ("ExecutorCheckPerms_hook", "start"),
+            ("ExecutorCheckPerms_hook", "end"),
+            ("ExecutorStart_hook", "end"),
+            ("ExecutorRun_hook", "start"),
+            ("emit_log_hook", "entry"), // ERROR: division by zero in worker
+            ("xact_callback", "PARALLEL_ABORT"),
+        ]);
+
+        verify_that!(worker_events, container_eq(expected_worker))
+    }
 }

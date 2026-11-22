@@ -6,29 +6,38 @@ use super::*;
 mod tests {
     use googletest::prelude::*;
 
-    /// Formats `(IsTransactionState, IsTransactionBlock, IsAbortedTransactionBlockState)`
+    /// Formats `(IsTransactionState, IsTransactionBlock, IsAbortedTransactionBlockState, IsSubTransaction)`
     /// trace columns into a space-separated label.
     #[rustfmt::skip]
-    fn tx_flags(state: &str, block: &str, aborted: &str) -> &'static str {
-        match (state, block, aborted) {
-            ("false", "false", "false") => "",
-            ("true",  "true",  "true" ) => "state block aborted",
+    fn tx_flags(state: &str, block: &str, aborted: &str, sub: &str) -> &'static str {
+        match (state, block, aborted, sub) {
+            ("false", "false", "false", "false") => "",
+            ("true",  "false", "false", "false") => "state",
+            ("false", "true",  "false", "false") => "block",
+            ("false", "false", "true",  "false") => "aborted",
+            ("false", "false", "false", "true" ) => "sub",
 
-            ("true",  "false", "false") => "state",
-            ("false", "true",  "false") => "block",
-            ("false", "false", "true" ) => "aborted",
+            ("true",  "true",  "false", "false") => "state block",
+            ("true",  "false", "true",  "false") => "state aborted",
+            ("true",  "false", "false", "true" ) => "state sub",
+            ("false", "true",  "true",  "false") => "block aborted",
+            ("false", "true",  "false", "true" ) => "block sub",
+            ("false", "false", "true",  "true" ) => "aborted sub",
 
-            ("true",  "true",  "false") => "state block",
-            ("true",  "false", "true" ) => "state aborted",
-            ("false", "true",  "true" ) => "block aborted",
+            ("true",  "true",  "true",  "false") => "state block aborted",
+            ("true",  "true",  "false", "true" ) => "state block sub",
+            ("true",  "false", "true",  "true" ) => "state aborted sub",
+            ("false", "true",  "true",  "true" ) => "block aborted sub",
 
-            _ => unreachable!("unexpected boolean columns: {state}/{block}/{aborted}"),
+            ("true",  "true",  "true",  "true" ) => "state block aborted sub",
+
+            _ => unreachable!("unexpected boolean columns: {state}/{block}/{aborted}/{sub}"),
         }
     }
 
     /// Filters trace lines to hooks relevant to `pg_otel` and projects
     /// `(hook, phase, tx_flags)` from `IsTransactionState()`, `IsTransactionBlock()`,
-    /// and `IsAbortedTransactionBlockState()`.
+    /// `IsAbortedTransactionBlockState()`, and `IsSubTransaction()`.
     fn tx_lifecycle(filename: &str) -> Vec<(&'static str, &'static str, &'static str)> {
         super::read_trace_rows(filename)
             .into_iter()
@@ -46,7 +55,7 @@ mod tests {
                     (
                         row.hook,
                         row.phase,
-                        tx_flags(row.tx_state, row.tx_block, row.tx_aborted),
+                        tx_flags(row.tx_state, row.tx_block, row.tx_aborted, row.tx_sub),
                     )
                 })
             })
@@ -440,7 +449,24 @@ mod tests {
             ("xact_callback", "ABORT", "block"),
         ]);
 
-        verify_that!(tx_lifecycle(filename), container_eq(expected))
+        verify_that!(tx_lifecycle(filename), container_eq(expected))?;
+
+        // Commit-time failure ends the transaction block completely (TBLOCK_DEFAULT),
+        // so the next statement executes normally rather than raising 25P02.
+        super::clear_trace(filename);
+        client.simple_query("SELECT 1")?;
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+            ]
+        )
     }
 
     #[pgrx::pg_test]
@@ -454,8 +480,8 @@ mod tests {
             (
                 "COMMIT",
                 &[
-                    ("subxact_callback", "OTHER_SUB", "state block"),
-                    ("subxact_callback", "COMMIT_SUB", "block"),
+                    ("subxact_callback", "OTHER_SUB", "state block sub"),
+                    ("subxact_callback", "COMMIT_SUB", "block sub"),
                     ("xact_callback", "PRE_COMMIT", "state block"),
                     ("xact_callback", "COMMIT", "block"),
                 ][..],
@@ -463,7 +489,7 @@ mod tests {
             (
                 "ROLLBACK",
                 &[
-                    ("subxact_callback", "ABORT_SUB", "block"),
+                    ("subxact_callback", "ABORT_SUB", "block sub"),
                     ("xact_callback", "ABORT", "block"),
                 ][..],
             ),
@@ -491,27 +517,27 @@ mod tests {
                 ("ProcessUtility_hook", "start", "state"),
                 ("ProcessUtility_hook", "end", "state block"),
                 // SAVEPOINT s1: DefineSavepoint() pushes a TRANS_DEFAULT/TBLOCK_SUBBEGIN node before
-                // StartSubTransaction() runs, so ProcessUtility(end) sees state=false, block=true.
+                // StartSubTransaction() runs, so ProcessUtility(end) sees state=false, block=true, sub=true.
                 ("emit_log_hook", "entry", "state block"),
                 ("ProcessUtility_hook", "start", "state block"),
-                ("ProcessUtility_hook", "end", "block"),
-                ("subxact_callback", "START_SUB", "state block"),
+                ("ProcessUtility_hook", "end", "block sub"),
+                ("subxact_callback", "START_SUB", "state block sub"),
                 // SELECT 1 / 0 -> subxact abort (TBLOCK_SUBINPROGRESS -> TBLOCK_SUBABORT)
-                ("emit_log_hook", "entry", "state block"),
-                ("emit_log_hook", "entry", "state block"), // ERROR: division by zero
-                ("subxact_callback", "ABORT_SUB", "block"),
+                ("emit_log_hook", "entry", "state block sub"),
+                ("emit_log_hook", "entry", "state block sub"), // ERROR: division by zero
+                ("subxact_callback", "ABORT_SUB", "block sub"),
                 // Rejected command in TBLOCK_SUBABORT
-                ("emit_log_hook", "entry", "block aborted"),
-                ("emit_log_hook", "entry", "block aborted"), // ERROR: 25P02
+                ("emit_log_hook", "entry", "block aborted sub"),
+                ("emit_log_hook", "entry", "block aborted sub"), // ERROR: 25P02
                 // ROLLBACK TO s1 flips aborted true -> false across ProcessUtility, then restarts subxact.
-                ("emit_log_hook", "entry", "block aborted"),
-                ("ProcessUtility_hook", "start", "block aborted"),
-                ("ProcessUtility_hook", "end", "block"),
-                ("subxact_callback", "START_SUB", "state block"),
-                // COMMIT / ROLLBACK from TBLOCK_SUBINPROGRESS exits ProcessUtility with state=true, block=true.
-                ("emit_log_hook", "entry", "state block"),
-                ("ProcessUtility_hook", "start", "state block"),
-                ("ProcessUtility_hook", "end", "state block"),
+                ("emit_log_hook", "entry", "block aborted sub"),
+                ("ProcessUtility_hook", "start", "block aborted sub"),
+                ("ProcessUtility_hook", "end", "block sub"),
+                ("subxact_callback", "START_SUB", "state block sub"),
+                // COMMIT / ROLLBACK from TBLOCK_SUBINPROGRESS exits ProcessUtility with state=true, block=true, sub=true.
+                ("emit_log_hook", "entry", "state block sub"),
+                ("ProcessUtility_hook", "start", "state block sub"),
+                ("ProcessUtility_hook", "end", "state block sub"),
             ];
             expected.extend_from_slice(end_callbacks);
 
@@ -519,6 +545,9 @@ mod tests {
         }
 
         // Error after savepoint followed by COMMIT or ROLLBACK of the entire transaction.
+        // Unlike TBLOCK_ABORT_END (where sub=false and xact_callback does not fire),
+        // TBLOCK_SUBABORT_END exits ProcessUtility with !IsTransactionState() && IsSubTransaction()
+        // and still fires xact_callback(ABORT).
         for end_cmd in ["ROLLBACK", "COMMIT"] {
             scoped_trace!("{end_cmd}");
             super::clear_trace(filename);
@@ -539,22 +568,344 @@ mod tests {
                     // SAVEPOINT s1
                     eq(&("emit_log_hook", "entry", "state block")),
                     eq(&("ProcessUtility_hook", "start", "state block")),
-                    eq(&("ProcessUtility_hook", "end", "block")),
-                    eq(&("subxact_callback", "START_SUB", "state block")),
+                    eq(&("ProcessUtility_hook", "end", "block sub")),
+                    eq(&("subxact_callback", "START_SUB", "state block sub")),
                     // SELECT 1 / 0
-                    eq(&("emit_log_hook", "entry", "state block")),
-                    eq(&("emit_log_hook", "entry", "state block")), // ERROR: division by zero
-                    eq(&("subxact_callback", "ABORT_SUB", "block")),
+                    eq(&("emit_log_hook", "entry", "state block sub")),
+                    eq(&("emit_log_hook", "entry", "state block sub")), // ERROR: division by zero
+                    eq(&("subxact_callback", "ABORT_SUB", "block sub")),
                     // Outer ROLLBACK / COMMIT
-                    eq(&("emit_log_hook", "entry", "block aborted")),
-                    eq(&("ProcessUtility_hook", "start", "block aborted")),
-                    eq(&("ProcessUtility_hook", "end", "block")),
+                    eq(&("emit_log_hook", "entry", "block aborted sub")),
+                    eq(&("ProcessUtility_hook", "start", "block aborted sub")),
+                    eq(&("ProcessUtility_hook", "end", "block sub")),
                     eq(&("xact_callback", "ABORT", "block")),
                 ]
             )?;
         }
 
         Ok(())
+    }
+
+    #[pgrx::pg_test]
+    fn nested_savepoint_abort_and_release() -> Result<()> {
+        let filename = "tx_state_nested_savepoint_abort_and_release";
+        let mut client = super::setup_test(filename);
+
+        // Nested savepoints: error inside s2 followed by outer ROLLBACK / COMMIT.
+        // At ProcessUtility_hook(end), IsSubTransaction() is true while IsTransactionState() is false,
+        // then s1 aborts via subxact_callback(ABORT_SUB) before xact_callback(ABORT).
+        for end_cmd in ["ROLLBACK", "COMMIT"] {
+            scoped_trace!("{end_cmd}");
+            super::clear_trace(filename);
+
+            client.simple_query("BEGIN")?;
+            client.simple_query("SAVEPOINT s1")?;
+            client.simple_query("SAVEPOINT s2")?;
+            assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
+            client.check_connection()?;
+            client.simple_query(end_cmd)?;
+
+            verify_that!(
+                tx_lifecycle(filename),
+                elements_are![
+                    // BEGIN
+                    eq(&("emit_log_hook", "entry", "state")),
+                    eq(&("ProcessUtility_hook", "start", "state")),
+                    eq(&("ProcessUtility_hook", "end", "state block")),
+                    // SAVEPOINT s1
+                    eq(&("emit_log_hook", "entry", "state block")),
+                    eq(&("ProcessUtility_hook", "start", "state block")),
+                    eq(&("ProcessUtility_hook", "end", "block sub")),
+                    eq(&("subxact_callback", "START_SUB", "state block sub")),
+                    // SAVEPOINT s2
+                    eq(&("emit_log_hook", "entry", "state block sub")),
+                    eq(&("ProcessUtility_hook", "start", "state block sub")),
+                    eq(&("ProcessUtility_hook", "end", "block sub")),
+                    eq(&("subxact_callback", "START_SUB", "state block sub")),
+                    // SELECT 1 / 0 -> s2 aborts
+                    eq(&("emit_log_hook", "entry", "state block sub")),
+                    eq(&("emit_log_hook", "entry", "state block sub")), // ERROR: division by zero
+                    eq(&("subxact_callback", "ABORT_SUB", "block sub")),
+                    // Outer ROLLBACK / COMMIT unwinds s1 then top-level xact
+                    eq(&("emit_log_hook", "entry", "block aborted sub")),
+                    eq(&("ProcessUtility_hook", "start", "block aborted sub")),
+                    eq(&("ProcessUtility_hook", "end", "block sub")),
+                    eq(&("subxact_callback", "ABORT_SUB", "block sub")),
+                    eq(&("xact_callback", "ABORT", "block")),
+                ]
+            )?;
+        }
+
+        // RELEASE SAVEPOINT commits the subtransaction and clears IsSubTransaction().
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        client.simple_query("SAVEPOINT s1")?;
+        client.simple_query("RELEASE SAVEPOINT s1")?;
+        client.simple_query("COMMIT")?;
+
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                // BEGIN
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // SAVEPOINT s1
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "block sub")),
+                eq(&("subxact_callback", "START_SUB", "state block sub")),
+                // RELEASE SAVEPOINT s1
+                eq(&("emit_log_hook", "entry", "state block sub")),
+                eq(&("ProcessUtility_hook", "start", "state block sub")),
+                eq(&("ProcessUtility_hook", "end", "state block sub")),
+                eq(&("subxact_callback", "OTHER_SUB", "state block sub")),
+                eq(&("subxact_callback", "COMMIT_SUB", "block sub")),
+                // COMMIT runs back at top level (sub=false)
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                eq(&("xact_callback", "PRE_COMMIT", "state block")),
+                eq(&("xact_callback", "COMMIT", "block")),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn deferred_constraint_trigger_runs_after_commit_process_utility() -> Result<()> {
+        let filename = "tx_state_deferred_constraint_trigger";
+        let mut client = super::setup_test(filename);
+
+        client.simple_query(
+            "CREATE TEMP TABLE t_def_src (id int); \
+             CREATE TEMP TABLE t_def_log (id int); \
+             CREATE FUNCTION fn_def_trig() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+                 IF NEW.id = 0 THEN \
+                     PERFORM 1 / NEW.id; \
+                 END IF; \
+                 INSERT INTO t_def_log VALUES (NEW.id); \
+                 RETURN NEW; \
+             END; $$; \
+             CREATE CONSTRAINT TRIGGER tr_def AFTER INSERT ON t_def_src \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fn_def_trig();",
+        )?;
+
+        // Successful COMMIT: deferred trigger runs its inner query after ProcessUtility_hook(end)
+        // and before xact_callback(PRE_COMMIT) across all PostgreSQL versions.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        client.simple_query("INSERT INTO t_def_src VALUES (1)")?;
+        client.simple_query("COMMIT")?;
+
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                // BEGIN
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // INSERT
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ExecutorStart_hook", "start", "state block")),
+                eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorEnd_hook", "start", "state block")),
+                eq(&("ExecutorEnd_hook", "end", "state block")),
+                // COMMIT -> ProcessUtility exits, then deferred trigger executes, then commit callbacks.
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                eq(&("ExecutorStart_hook", "start", "state block")),
+                eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorEnd_hook", "start", "state block")),
+                eq(&("ExecutorEnd_hook", "end", "state block")),
+                eq(&("xact_callback", "PRE_COMMIT", "state block")),
+                eq(&("xact_callback", "COMMIT", "block")),
+            ]
+        )?;
+
+        // Failing deferred trigger during COMMIT: aborts after ProcessUtility_hook(end) while
+        // IsTransactionBlock() is true, then exits the transaction block (next SELECT runs normally).
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        client.simple_query("INSERT INTO t_def_src VALUES (0)")?;
+        assert_that!(client.simple_query("COMMIT"), err(anything()));
+        client.check_connection()?;
+
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                // BEGIN
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // INSERT
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ExecutorStart_hook", "start", "state block")),
+                eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorEnd_hook", "start", "state block")),
+                eq(&("ExecutorEnd_hook", "end", "state block")),
+                // COMMIT -> trigger fails during planning of 1 / NEW.id (no ExecutorStart for it)
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                eq(&("emit_log_hook", "entry", "state block")), // ERROR: division by zero
+                eq(&("xact_callback", "ABORT", "block")),
+            ]
+        )?;
+
+        super::clear_trace(filename);
+        client.simple_query("SELECT 1")?;
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn batch_set_then_commit_or_rollback() -> Result<()> {
+        let filename = "tx_state_batch_set_then_commit_or_rollback";
+        let mut client = super::setup_test(filename);
+
+        super::clear_trace(filename);
+        client.simple_query("SET work_mem = '16MB'; COMMIT")?;
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry", "state")),
+                // SET runs under implicit transaction block.
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // COMMIT warns and ends via TBLOCK_END.
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("emit_log_hook", "entry", "state block")), // WARNING: no transaction in progress
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                eq(&("xact_callback", "PRE_COMMIT", "state block")),
+                eq(&("xact_callback", "COMMIT", "block")),
+            ]
+        )?;
+
+        super::clear_trace(filename);
+        client.simple_query("SET work_mem = '16MB'; ROLLBACK")?;
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry", "state")),
+                // SET runs under implicit transaction block.
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // ROLLBACK warns and aborts via TBLOCK_ABORT_PENDING.
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("emit_log_hook", "entry", "state block")), // WARNING: no transaction in progress
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                eq(&("xact_callback", "ABORT", "block")),
+            ]
+        )
+    }
+
+    /// Projects `emit_log_hook`, `xact_callback`, and `subxact_callback` events into
+    /// `(hook, phase, tx_flags, is_error_elevel, sqlstate)`.
+    fn emit_log_events(
+        filename: &str,
+    ) -> Vec<(&'static str, &'static str, &'static str, bool, &'static str)> {
+        super::read_trace_rows(filename)
+            .into_iter()
+            .filter_map(|row| {
+                let flags = tx_flags(row.tx_state, row.tx_block, row.tx_aborted, row.tx_sub);
+
+                match row.hook {
+                    "emit_log_hook" => {
+                        let elevel: i32 = row
+                            .details
+                            .strip_prefix("elevel=")?
+                            .split_once(' ')?
+                            .0
+                            .parse()
+                            .ok()?;
+                        let sqlstate = row.details.split_once("sqlstate=")?.1.split_once(' ')?.0;
+                        Some((
+                            row.hook,
+                            row.phase,
+                            flags,
+                            elevel >= pgrx::pg_sys::PGERROR as i32,
+                            sqlstate,
+                        ))
+                    }
+                    "xact_callback" | "subxact_callback" => {
+                        Some((row.hook, row.phase, flags, false, ""))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    #[pgrx::pg_test]
+    fn emit_log_sqlstate_and_aborted_block_isolation() -> Result<()> {
+        let filename = "tx_state_emit_log_sqlstate_and_aborted_block_isolation";
+        let mut client = super::setup_test(filename);
+
+        // Non-error log and warning records carry elevel < PGERROR and specific SQLSTATEs.
+        super::clear_trace(filename);
+        client.simple_query("COMMIT")?;
+        verify_that!(
+            emit_log_events(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry", "state", false, "00000")), // LOG: statement
+                eq(&("emit_log_hook", "entry", "state", false, "25P01")), // WARNING: no transaction in progress
+                eq(&("xact_callback", "PRE_COMMIT", "state", false, "")),
+                eq(&("xact_callback", "COMMIT", "", false, "")),
+            ]
+        )?;
+
+        // An error in an active transaction emits ERROR before xact_callback(ABORT),
+        // then subsequent rejected commands (DML, syntax error, utility, extended query)
+        // observe aborted=true and trigger no abort callbacks.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
+        client.check_connection()?;
+        assert_that!(client.simple_query("SELECT 1"), err(anything()));
+        client.check_connection()?;
+        assert_that!(client.simple_query("blah"), err(anything()));
+        client.check_connection()?;
+        assert_that!(client.simple_query("SAVEPOINT s1"), err(anything()));
+        client.check_connection()?;
+        assert_that!(client.execute("SELECT 1", &[]), err(anything()));
+        client.check_connection()?;
+        client.simple_query("ROLLBACK")?;
+
+        verify_that!(
+            emit_log_events(filename),
+            elements_are![
+                // BEGIN
+                eq(&("emit_log_hook", "entry", "state", false, "00000")),
+                // SELECT 1 / 0 -> WillAbort
+                eq(&("emit_log_hook", "entry", "state block", false, "00000")),
+                eq(&("emit_log_hook", "entry", "state block", true, "22012")),
+                eq(&("xact_callback", "ABORT", "block", false, "")),
+                // Rejected simple query DML -> AlreadyAborted (25P02)
+                eq(&("emit_log_hook", "entry", "block aborted", false, "00000")),
+                eq(&("emit_log_hook", "entry", "block aborted", true, "25P02")),
+                // Rejected syntax error -> AlreadyAborted (42601, no abort callback)
+                eq(&("emit_log_hook", "entry", "block aborted", true, "42601")),
+                // Rejected utility command -> AlreadyAborted (25P02)
+                eq(&("emit_log_hook", "entry", "block aborted", false, "00000")),
+                eq(&("emit_log_hook", "entry", "block aborted", true, "25P02")),
+                // Rejected extended query -> fails in Parse before log_statement (25P02)
+                eq(&("emit_log_hook", "entry", "block aborted", true, "25P02")),
+                // ROLLBACK
+                eq(&("emit_log_hook", "entry", "block aborted", false, "00000")),
+            ]
+        )
     }
 
     #[pgrx::pg_test]

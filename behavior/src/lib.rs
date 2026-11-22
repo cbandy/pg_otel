@@ -71,10 +71,18 @@ pub extern "C-unwind" fn _PG_init() {
                 } else {
                     Default::default()
                 };
+                let sqlstate = unsafe {
+                    ffi::CStr::from_ptr(pg_sys::unpack_sql_state(err.sqlerrcode)).to_string_lossy()
+                };
                 log_event(
                     "emit_log_hook",
                     "entry",
-                    &format!("elevel={} message={:?}", err.elevel, message.as_ref()),
+                    &format!(
+                        "elevel={} sqlstate={} message={:?}",
+                        err.elevel,
+                        sqlstate.as_ref(),
+                        message.as_ref()
+                    ),
                 );
             }
             if let Some(next) = unsafe { HOOK_EMIT_LOG } {
@@ -532,7 +540,7 @@ pub extern "C-unwind" fn _PG_init() {
 
 unsafe fn query_desc_offsets(query: *mut pg_sys::QueryDesc) -> String {
     let qd = unsafe { query.as_ref() };
-    format_offsets(
+    let offsets = format_offsets(
         qd.and_then(|q| unsafe { q.plannedstmt.as_ref() })
             .map(|p| (p.stmt_location, p.stmt_len)),
         qd.and_then(|q| {
@@ -540,7 +548,12 @@ unsafe fn query_desc_offsets(query: *mut pg_sys::QueryDesc) -> String {
                 .then(|| unsafe { ffi::CStr::from_ptr(q.sourceText).to_str().ok() })
         })
         .flatten(),
-    )
+    );
+    if offsets.is_empty() {
+        format!("qd={query:p}")
+    } else {
+        format!("qd={query:p} {offsets}")
+    }
 }
 
 unsafe fn planned_stmt_offsets(ps: *mut pg_sys::PlannedStmt, qs: *const ffi::c_char) -> String {
@@ -592,6 +605,8 @@ fn log_event(hook_name: &str, phase: &str, details: &str) {
     let tx_state = unsafe { pg_sys::IsTransactionState() };
     let tx_block = unsafe { pg_sys::IsTransactionBlock() };
     let tx_aborted = unsafe { pg_sys::IsAbortedTransactionBlockState() };
+    let tx_sub = unsafe { pg_sys::IsSubTransaction() };
+    let tx_subxid = unsafe { pg_sys::GetCurrentSubTransactionId() };
     let dqs = unsafe {
         let ptr = pg_sys::debug_query_string;
         if ptr.is_null() {
@@ -615,7 +630,7 @@ fn log_event(hook_name: &str, phase: &str, details: &str) {
     {
         // Format the line first for an atomic write; `writeln!` does not.
         let line = format!(
-            "{pid}\t{next}\t{hook_name}\t{phase}\t{tx_state}\t{tx_block}\t{tx_aborted}\t{dqs}\t{details}\n"
+            "{pid}\t{next}\t{hook_name}\t{phase}\t{tx_state}\t{tx_block}\t{tx_aborted}\t{tx_sub}\t{tx_subxid}\t{dqs}\t{details}\n"
         );
         if let Ok(n) = file.write(line.as_bytes()) {
             assert_eq!(n, line.len());

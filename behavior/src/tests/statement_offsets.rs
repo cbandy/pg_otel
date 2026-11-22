@@ -1527,4 +1527,82 @@ mod tests {
 
         Ok(())
     }
+
+    /// Verifies that `ExecutorEnd_hook` preserves the exact `stmt_location`, `stmt_len`, and
+    /// `sourceText` observed in `ExecutorStart_hook`, and that `VariableSetStmt` (`SET`) advances
+    /// batch offsets cleanly across statements.
+    #[pgrx::pg_test]
+    fn executor_end_preserves_statement_offsets() -> Result<()> {
+        let filename = "executor_end_preserves_statement_offsets";
+        let mut client = super::setup_test(filename);
+
+        let execution_starts = |file: &str| -> Vec<&'static str> {
+            super::read_trace_rows(file)
+                .into_iter()
+                .filter_map(|row| {
+                    let details = row
+                        .details
+                        .find("loc=")
+                        .map_or(row.details, |i| &row.details[i..]);
+                    if row.phase == "start"
+                        && matches!(
+                            row.hook,
+                            "ProcessUtility_hook" | "ExecutorStart_hook" | "ExecutorEnd_hook"
+                        )
+                    {
+                        let projected: &'static str =
+                            Box::leak(format!("{}\t{details}", row.hook).into_boxed_str());
+                        Some(projected)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        super::clear_trace(filename);
+        client.simple_query("SELECT 1;")?;
+        verify_that!(
+            execution_starts(filename),
+            elements_are![
+                eq(&"ExecutorStart_hook\tloc=0 len=8 sql=\"SELECT 1;\""),
+                eq(&"ExecutorEnd_hook\tloc=0 len=8 sql=\"SELECT 1;\""),
+            ]
+        )?;
+
+        super::clear_trace(filename);
+        client.simple_query("SET work_mem = '16MB'; SELECT 1; SELECT 2;")?;
+        std::cfg_select! {
+            any(
+                feature = "pg13",
+                feature = "pg14",
+                feature = "pg15",
+                feature = "pg16",
+                feature = "pg17",
+            ) => {
+                verify_that!(
+                    execution_starts(filename),
+                    elements_are![
+                        eq(&"ProcessUtility_hook\tloc=0 len=21 sql=\"SET work_mem = '16MB'; SELECT 1; SELECT 2;\""),
+                        eq(&"ExecutorStart_hook\tloc=22 len=9 sql=\"SET work_mem = '16MB'; SELECT 1; SELECT 2;\""),
+                        eq(&"ExecutorEnd_hook\tloc=22 len=9 sql=\"SET work_mem = '16MB'; SELECT 1; SELECT 2;\""),
+                        eq(&"ExecutorStart_hook\tloc=32 len=9 sql=\"SET work_mem = '16MB'; SELECT 1; SELECT 2;\""),
+                        eq(&"ExecutorEnd_hook\tloc=32 len=9 sql=\"SET work_mem = '16MB'; SELECT 1; SELECT 2;\""),
+                    ]
+                )
+            }
+            _ => {
+                verify_that!(
+                    execution_starts(filename),
+                    elements_are![
+                        eq(&"ProcessUtility_hook\tloc=0 len=21 sql=\"SET work_mem = '16MB'; SELECT 1; SELECT 2;\""),
+                        eq(&"ExecutorStart_hook\tloc=23 len=8 sql=\"SET work_mem = '16MB'; SELECT 1; SELECT 2;\""),
+                        eq(&"ExecutorEnd_hook\tloc=23 len=8 sql=\"SET work_mem = '16MB'; SELECT 1; SELECT 2;\""),
+                        eq(&"ExecutorStart_hook\tloc=33 len=8 sql=\"SET work_mem = '16MB'; SELECT 1; SELECT 2;\""),
+                        eq(&"ExecutorEnd_hook\tloc=33 len=8 sql=\"SET work_mem = '16MB'; SELECT 1; SELECT 2;\""),
+                    ]
+                )
+            }
+        }
+    }
 }
