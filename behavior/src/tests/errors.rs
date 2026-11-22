@@ -296,4 +296,577 @@ mod tests {
             ]
         )
     }
+
+    #[pgrx::pg_test]
+    fn executor_start_permission_error_skips_executor_end() -> Result<()> {
+        let filename = "executor_start_permission_error_skips_executor_end";
+        let mut client = super::setup_test(filename);
+
+        client.simple_query("BEGIN")?;
+        client.simple_query("CREATE ROLE r_no_perm NOSUPERUSER")?;
+        client.simple_query("CREATE TEMP TABLE t_no_perm (id int)")?;
+        client.simple_query("SET LOCAL ROLE r_no_perm")?;
+        super::clear_trace(filename);
+
+        assert_that!(
+            client.simple_query("SELECT * FROM t_no_perm"),
+            err(predicate(|e: &postgres::Error| {
+                e.code() == Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+            }))
+        );
+        client.check_connection()?;
+
+        let trace = super::read_trace(filename);
+        client.simple_query("ROLLBACK")?;
+
+        verify_that!(
+            trace,
+            elements_are![
+                eq(&("emit_log_hook", "entry")), // LOG: statement
+                eq(&("post_parse_analyze_hook", "start")),
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("planner_hook", "start")),
+                eq(&("planner_hook", "end")),
+                eq(&("ExecutorStart_hook", "start")),
+                eq(&("emit_log_hook", "entry")), // ERROR: permission denied (before ExecutorCheckPerms_hook)
+                eq(&("xact_callback", "ABORT")),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn plpgsql_exception_skips_inner_executor_end_then_finishes_outer_utility() -> Result<()> {
+        let filename = "plpgsql_exception_skips_inner_executor_end_then_finishes_outer_utility";
+        let mut client = super::setup_test(filename);
+
+        client.simple_query("CREATE TEMP TABLE t_exc_err (value) AS VALUES (0)")?;
+        super::clear_trace(filename);
+
+        client.simple_query(
+            "DO $$ BEGIN PERFORM 1 / value FROM t_exc_err; EXCEPTION WHEN division_by_zero THEN END $$",
+        )?;
+
+        verify_that!(
+            super::read_trace(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry")), // LOG: statement
+                // DO
+                eq(&("post_parse_analyze_hook", "start")),
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("ProcessUtility_hook", "start")),
+                eq(&("subxact_callback", "START_SUB")),
+                // PERFORM 1 / value FROM t_exc_err -> fails in ExecutorRun, skipping ExecutorEnd
+                eq(&("post_parse_analyze_hook", "start")),
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("planner_hook", "start")),
+                eq(&("planner_hook", "end")),
+                eq(&("ExecutorStart_hook", "start")),
+                eq(&("ExecutorCheckPerms_hook", "start")),
+                eq(&("ExecutorCheckPerms_hook", "end")),
+                eq(&("ExecutorStart_hook", "end")),
+                eq(&("ExecutorRun_hook", "start")),
+                eq(&("subxact_callback", "ABORT_SUB")),
+                // Outer DO completes normally after EXCEPTION catches the error
+                eq(&("ProcessUtility_hook", "end")),
+                eq(&("xact_callback", "PRE_COMMIT")),
+                eq(&("xact_callback", "COMMIT")),
+            ]
+        )
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum SubxactLifecycleEvent {
+        ProcessUtility {
+            phase: &'static str,
+            subxid: u32,
+        },
+        ExecutorStart {
+            subxid: u32,
+            qd: &'static str,
+        },
+        ExecutorEnd {
+            subxid: u32,
+            qd: &'static str,
+        },
+        Subxact {
+            phase: &'static str,
+            tx_subxid: u32,
+            sub_id: u32,
+            parent_sub_id: u32,
+        },
+        Xact {
+            phase: &'static str,
+        },
+        EmitLogError {
+            sqlstate: &'static str,
+        },
+    }
+
+    fn parse_qd(details: &'static str) -> Option<&'static str> {
+        let rest = details.strip_prefix("qd=")?;
+        Some(rest.split_once(' ').map_or(rest, |(p, _)| p))
+    }
+
+    fn parse_subxact_ids(details: &'static str) -> Option<(u32, u32)> {
+        let mut sub_id = None;
+        let mut parent_sub_id = None;
+        for token in details.split(' ') {
+            if let Some(v) = token.strip_prefix("sub_id=") {
+                sub_id = v.parse().ok();
+            } else if let Some(v) = token.strip_prefix("parent_sub_id=") {
+                parent_sub_id = v.parse().ok();
+            }
+        }
+        Some((sub_id?, parent_sub_id?))
+    }
+
+    fn subxact_lifecycle(filename: &str) -> Vec<SubxactLifecycleEvent> {
+        super::read_trace_rows(filename)
+            .into_iter()
+            .filter_map(|row| {
+                let subxid: u32 = row.tx_subxid.parse().ok()?;
+
+                match (row.hook, row.phase) {
+                    ("ProcessUtility_hook", "start" | "end") => {
+                        Some(SubxactLifecycleEvent::ProcessUtility {
+                            phase: row.phase,
+                            subxid,
+                        })
+                    }
+                    ("ExecutorStart_hook", "start") => Some(SubxactLifecycleEvent::ExecutorStart {
+                        subxid,
+                        qd: parse_qd(row.details)?,
+                    }),
+                    ("ExecutorEnd_hook", "start") => Some(SubxactLifecycleEvent::ExecutorEnd {
+                        subxid,
+                        qd: parse_qd(row.details)?,
+                    }),
+                    ("subxact_callback", _) => {
+                        let (sub_id, parent_sub_id) = parse_subxact_ids(row.details)?;
+                        Some(SubxactLifecycleEvent::Subxact {
+                            phase: row.phase,
+                            tx_subxid: subxid,
+                            sub_id,
+                            parent_sub_id,
+                        })
+                    }
+                    ("xact_callback", _) => Some(SubxactLifecycleEvent::Xact { phase: row.phase }),
+                    ("emit_log_hook", _) => {
+                        let elevel: i32 = row
+                            .details
+                            .strip_prefix("elevel=")?
+                            .split_once(' ')?
+                            .0
+                            .parse()
+                            .ok()?;
+                        if elevel >= pgrx::pg_sys::PGERROR as i32 {
+                            let sqlstate =
+                                row.details.split_once("sqlstate=")?.1.split_once(' ')?.0;
+                            Some(SubxactLifecycleEvent::EmitLogError { sqlstate })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    #[pgrx::pg_test]
+    fn plpgsql_exception_inside_outer_select_preserves_outer_executor_and_subxid() -> Result<()> {
+        let filename = "plpgsql_exception_inside_outer_select_preserves_outer_executor_and_subxid";
+        let mut client = super::setup_test(filename);
+
+        client.simple_query(
+            "CREATE TEMP TABLE t_exc_fn (value) AS VALUES (0); \
+             CREATE FUNCTION fn_exc_catch() RETURNS int LANGUAGE plpgsql AS $$ \
+             BEGIN \
+                 PERFORM 1 / value FROM t_exc_fn; \
+                 RETURN 0; \
+             EXCEPTION WHEN division_by_zero THEN \
+                 PERFORM 1; \
+                 RETURN 99; \
+             END; $$;",
+        )?;
+        super::clear_trace(filename);
+
+        client.simple_query("SELECT fn_exc_catch()")?;
+
+        let events = subxact_lifecycle(filename);
+        let qds: Vec<&'static str> = events
+            .iter()
+            .filter_map(|e| match e {
+                SubxactLifecycleEvent::ExecutorStart { qd, .. } => Some(*qd),
+                _ => None,
+            })
+            .collect();
+        assert_that!(qds, len(eq(3)));
+        let qd_outer = qds[0];
+        let qd_fail = qds[1];
+        let qd_recovery = qds[2];
+        assert_that!(qd_fail, not(eq(qd_outer)));
+        assert_that!(qd_recovery, not(eq(qd_outer)));
+
+        verify_that!(
+            events,
+            elements_are![
+                eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 1,
+                    qd: qd_outer,
+                }),
+                eq(&SubxactLifecycleEvent::Subxact {
+                    phase: "START_SUB",
+                    tx_subxid: 2,
+                    sub_id: 2,
+                    parent_sub_id: 1,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 2,
+                    qd: qd_fail,
+                }),
+                eq(&SubxactLifecycleEvent::Subxact {
+                    phase: "ABORT_SUB",
+                    tx_subxid: 2,
+                    sub_id: 2,
+                    parent_sub_id: 1,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 1,
+                    qd: qd_recovery,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorEnd {
+                    subxid: 1,
+                    qd: qd_recovery,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorEnd {
+                    subxid: 1,
+                    qd: qd_outer,
+                }),
+                eq(&SubxactLifecycleEvent::Xact {
+                    phase: "PRE_COMMIT",
+                }),
+                eq(&SubxactLifecycleEvent::Xact { phase: "COMMIT" }),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn plpgsql_exception_inside_do_runs_post_exception_queries_before_utility_end() -> Result<()> {
+        let filename = "plpgsql_exception_inside_do_runs_post_exception_queries_before_utility_end";
+        let mut client = super::setup_test(filename);
+
+        client.simple_query("CREATE TEMP TABLE t_exc_do (value) AS VALUES (0)")?;
+        super::clear_trace(filename);
+
+        client.simple_query(
+            "DO $$ \
+             BEGIN \
+                 PERFORM 1; \
+                 BEGIN \
+                     PERFORM 1 / value FROM t_exc_do; \
+                 EXCEPTION WHEN division_by_zero THEN \
+                     PERFORM 2; \
+                 END; \
+                 PERFORM 3; \
+             END $$",
+        )?;
+
+        let events = subxact_lifecycle(filename);
+        let qds: Vec<&'static str> = events
+            .iter()
+            .filter_map(|e| match e {
+                SubxactLifecycleEvent::ExecutorStart { qd, .. } => Some(*qd),
+                _ => None,
+            })
+            .collect();
+        assert_that!(qds, len(eq(4)));
+        let (qd1, qd_fail, qd2, qd3) = (qds[0], qds[1], qds[2], qds[3]);
+
+        verify_that!(
+            events,
+            elements_are![
+                eq(&SubxactLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorStart { subxid: 1, qd: qd1 }),
+                eq(&SubxactLifecycleEvent::ExecutorEnd { subxid: 1, qd: qd1 }),
+                eq(&SubxactLifecycleEvent::Subxact {
+                    phase: "START_SUB",
+                    tx_subxid: 2,
+                    sub_id: 2,
+                    parent_sub_id: 1,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 2,
+                    qd: qd_fail,
+                }),
+                eq(&SubxactLifecycleEvent::Subxact {
+                    phase: "ABORT_SUB",
+                    tx_subxid: 2,
+                    sub_id: 2,
+                    parent_sub_id: 1,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorStart { subxid: 1, qd: qd2 }),
+                eq(&SubxactLifecycleEvent::ExecutorEnd { subxid: 1, qd: qd2 }),
+                eq(&SubxactLifecycleEvent::ExecutorStart { subxid: 1, qd: qd3 }),
+                eq(&SubxactLifecycleEvent::ExecutorEnd { subxid: 1, qd: qd3 }),
+                eq(&SubxactLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 1,
+                }),
+                eq(&SubxactLifecycleEvent::Xact {
+                    phase: "PRE_COMMIT",
+                }),
+                eq(&SubxactLifecycleEvent::Xact { phase: "COMMIT" }),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn nested_plpgsql_exceptions_inside_outer_select_unwind_only_inner_subxid() -> Result<()> {
+        let filename = "nested_plpgsql_exceptions_inside_outer_select_unwind_only_inner_subxid";
+        let mut client = super::setup_test(filename);
+
+        client.simple_query(
+            "CREATE TEMP TABLE t_exc_nested (value) AS VALUES (0); \
+             CREATE FUNCTION fn_exc_inner_fail() RETURNS int LANGUAGE plpgsql AS $$ \
+             BEGIN \
+                 PERFORM 1 / value FROM t_exc_nested; \
+                 RETURN 0; \
+             END; $$; \
+             CREATE FUNCTION fn_exc_nested() RETURNS int LANGUAGE plpgsql AS $$ \
+             BEGIN \
+                 BEGIN \
+                     PERFORM 1; \
+                     BEGIN \
+                         PERFORM fn_exc_inner_fail(); \
+                     EXCEPTION WHEN division_by_zero THEN \
+                         PERFORM 2; \
+                     END; \
+                 EXCEPTION WHEN others THEN \
+                     PERFORM 3; \
+                 END; \
+                 RETURN 1; \
+             END; $$;",
+        )?;
+        super::clear_trace(filename);
+
+        client.simple_query("SELECT fn_exc_nested()")?;
+
+        let events = subxact_lifecycle(filename);
+        let qds: Vec<&'static str> = events
+            .iter()
+            .filter_map(|e| match e {
+                SubxactLifecycleEvent::ExecutorStart { qd, .. } => Some(*qd),
+                _ => None,
+            })
+            .collect();
+        assert_that!(qds, len(eq(5)));
+        let (qd_outer, qd_pre, qd_mid, qd_leaf, qd_handler) =
+            (qds[0], qds[1], qds[2], qds[3], qds[4]);
+        assert_that!(qd_pre, not(eq(qd_outer)));
+        assert_that!(qd_mid, not(eq(qd_outer)));
+        assert_that!(qd_leaf, not(eq(qd_outer)));
+        assert_that!(qd_leaf, not(eq(qd_mid)));
+        assert_that!(qd_handler, not(eq(qd_outer)));
+
+        verify_that!(
+            events,
+            elements_are![
+                eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 1,
+                    qd: qd_outer,
+                }),
+                eq(&SubxactLifecycleEvent::Subxact {
+                    phase: "START_SUB",
+                    tx_subxid: 2,
+                    sub_id: 2,
+                    parent_sub_id: 1,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 2,
+                    qd: qd_pre,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorEnd {
+                    subxid: 2,
+                    qd: qd_pre,
+                }),
+                eq(&SubxactLifecycleEvent::Subxact {
+                    phase: "START_SUB",
+                    tx_subxid: 3,
+                    sub_id: 3,
+                    parent_sub_id: 2,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 3,
+                    qd: qd_mid,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 3,
+                    qd: qd_leaf,
+                }),
+                eq(&SubxactLifecycleEvent::Subxact {
+                    phase: "ABORT_SUB",
+                    tx_subxid: 3,
+                    sub_id: 3,
+                    parent_sub_id: 2,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 2,
+                    qd: qd_handler,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorEnd {
+                    subxid: 2,
+                    qd: qd_handler,
+                }),
+                eq(&SubxactLifecycleEvent::Subxact {
+                    phase: "OTHER_SUB",
+                    tx_subxid: 2,
+                    sub_id: 2,
+                    parent_sub_id: 1,
+                }),
+                eq(&SubxactLifecycleEvent::Subxact {
+                    phase: "COMMIT_SUB",
+                    tx_subxid: 2,
+                    sub_id: 2,
+                    parent_sub_id: 1,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorEnd {
+                    subxid: 1,
+                    qd: qd_outer,
+                }),
+                eq(&SubxactLifecycleEvent::Xact {
+                    phase: "PRE_COMMIT",
+                }),
+                eq(&SubxactLifecycleEvent::Xact { phase: "COMMIT" }),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn plpgsql_exception_inside_savepoint_preserves_savepoint_and_outer_select() -> Result<()> {
+        let filename = "plpgsql_exception_inside_savepoint_preserves_savepoint_and_outer_select";
+        let mut client = super::setup_test(filename);
+
+        client.simple_query(
+            "CREATE TEMP TABLE t_exc_sp (value) AS VALUES (0); \
+             CREATE FUNCTION fn_exc_sp_catch() RETURNS int LANGUAGE plpgsql AS $$ \
+             BEGIN \
+                 PERFORM 1 / value FROM t_exc_sp; \
+                 RETURN 0; \
+             EXCEPTION WHEN division_by_zero THEN \
+                 PERFORM 1; \
+                 RETURN 99; \
+             END; $$;",
+        )?;
+        super::clear_trace(filename);
+
+        client.simple_query("BEGIN")?;
+        client.simple_query("SAVEPOINT s1")?;
+        client.simple_query("SELECT fn_exc_sp_catch()")?;
+        client.simple_query("COMMIT")?;
+
+        let events = subxact_lifecycle(filename);
+        let qds: Vec<&'static str> = events
+            .iter()
+            .filter_map(|e| match e {
+                SubxactLifecycleEvent::ExecutorStart { qd, .. } => Some(*qd),
+                _ => None,
+            })
+            .collect();
+        assert_that!(qds, len(eq(3)));
+        let (qd_outer, qd_fail, qd_recovery) = (qds[0], qds[1], qds[2]);
+        assert_that!(qd_fail, not(eq(qd_outer)));
+        assert_that!(qd_recovery, not(eq(qd_outer)));
+
+        verify_that!(
+            events,
+            elements_are![
+                // BEGIN
+                eq(&SubxactLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&SubxactLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 1,
+                }),
+                // SAVEPOINT s1
+                eq(&SubxactLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&SubxactLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 2,
+                }),
+                eq(&SubxactLifecycleEvent::Subxact {
+                    phase: "START_SUB",
+                    tx_subxid: 2,
+                    sub_id: 2,
+                    parent_sub_id: 1,
+                }),
+                // SELECT fn_exc_sp_catch()
+                eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 2,
+                    qd: qd_outer,
+                }),
+                eq(&SubxactLifecycleEvent::Subxact {
+                    phase: "START_SUB",
+                    tx_subxid: 3,
+                    sub_id: 3,
+                    parent_sub_id: 2,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 3,
+                    qd: qd_fail,
+                }),
+                eq(&SubxactLifecycleEvent::Subxact {
+                    phase: "ABORT_SUB",
+                    tx_subxid: 3,
+                    sub_id: 3,
+                    parent_sub_id: 2,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 2,
+                    qd: qd_recovery,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorEnd {
+                    subxid: 2,
+                    qd: qd_recovery,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorEnd {
+                    subxid: 2,
+                    qd: qd_outer,
+                }),
+                // COMMIT
+                eq(&SubxactLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 2,
+                }),
+                eq(&SubxactLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 2,
+                }),
+                eq(&SubxactLifecycleEvent::Subxact {
+                    phase: "OTHER_SUB",
+                    tx_subxid: 2,
+                    sub_id: 2,
+                    parent_sub_id: 1,
+                }),
+                eq(&SubxactLifecycleEvent::Subxact {
+                    phase: "COMMIT_SUB",
+                    tx_subxid: 2,
+                    sub_id: 2,
+                    parent_sub_id: 1,
+                }),
+                eq(&SubxactLifecycleEvent::Xact {
+                    phase: "PRE_COMMIT",
+                }),
+                eq(&SubxactLifecycleEvent::Xact { phase: "COMMIT" }),
+            ]
+        )
+    }
 }

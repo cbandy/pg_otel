@@ -193,4 +193,54 @@ mod tests {
         client.simple_query("DROP EVENT TRIGGER tr_evt; DROP FUNCTION fn_evt_trig()")?;
         Ok(())
     }
+
+    #[pgrx::pg_test]
+    fn nested_queries_have_distinct_query_descs() -> Result<()> {
+        let filename = "nested_queries_have_distinct_query_descs";
+        let mut client = super::setup_test(filename);
+
+        client.simple_query(
+            "CREATE FUNCTION fn_qd_nested() RETURNS int LANGUAGE plpgsql AS $$ \
+             BEGIN \
+                 PERFORM 1; \
+                 RETURN 42; \
+             END; $$;",
+        )?;
+        super::clear_trace(filename);
+
+        client.simple_query("SELECT fn_qd_nested()")?;
+
+        let qd_events: Vec<(&'static str, &'static str)> = super::read_trace_rows(filename)
+            .into_iter()
+            .filter_map(|row| {
+                if row.phase == "start"
+                    && matches!(row.hook, "ExecutorStart_hook" | "ExecutorEnd_hook")
+                {
+                    let qd = row
+                        .details
+                        .strip_prefix("qd=")?
+                        .split_once(' ')
+                        .map_or_else(|| row.details.strip_prefix("qd=").unwrap(), |(p, _)| p);
+                    Some((row.hook, qd))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        assert_that!(qd_events, len(eq(4)));
+        let outer = qd_events[0].1;
+        let inner = qd_events[1].1;
+        assert_that!(outer, not(eq(inner)));
+
+        verify_that!(
+            qd_events,
+            elements_are![
+                eq(&("ExecutorStart_hook", outer)),
+                eq(&("ExecutorStart_hook", inner)),
+                eq(&("ExecutorEnd_hook", inner)),
+                eq(&("ExecutorEnd_hook", outer)),
+            ]
+        )
+    }
 }

@@ -155,4 +155,89 @@ mod tests {
 
         verify_that!(super::read_trace(filename), container_eq(expected))
     }
+
+    fn executor_qd_events(filename: &str) -> Vec<(&'static str, &'static str)> {
+        super::read_trace_rows(filename)
+            .into_iter()
+            .filter_map(|row| {
+                if row.phase == "start"
+                    && matches!(
+                        row.hook,
+                        "ExecutorStart_hook"
+                            | "ExecutorRun_hook"
+                            | "ExecutorFinish_hook"
+                            | "ExecutorEnd_hook"
+                    )
+                {
+                    let qd = row
+                        .details
+                        .strip_prefix("qd=")?
+                        .split_once(' ')
+                        .map_or_else(|| row.details.strip_prefix("qd=").unwrap(), |(p, _)| p);
+                    Some((row.hook, qd))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[pgrx::pg_test]
+    fn interleaved_cursors_use_distinct_query_descs_and_close_non_lifo() -> Result<()> {
+        let filename = "interleaved_cursors_use_distinct_query_descs_and_close_non_lifo";
+        let mut client = super::setup_test(filename);
+        super::clear_trace(filename);
+
+        client.execute("BEGIN", &[])?;
+        client.execute("DECLARE c1 CURSOR FOR SELECT 1", &[])?;
+        client.execute("DECLARE c2 CURSOR FOR SELECT 2", &[])?;
+        client.execute("FETCH 1 FROM c1", &[])?;
+        client.execute("FETCH 1 FROM c2", &[])?;
+        client.execute("CLOSE c1", &[])?;
+        client.execute("CLOSE c2", &[])?;
+        client.execute("COMMIT", &[])?;
+
+        let events = executor_qd_events(filename);
+        assert_that!(events, len(eq(8)));
+        let qd1 = events[0].1;
+        let qd2 = events[1].1;
+        assert_that!(qd1, not(eq(qd2)));
+
+        verify_that!(
+            events,
+            elements_are![
+                eq(&("ExecutorStart_hook", qd1)),
+                eq(&("ExecutorStart_hook", qd2)),
+                eq(&("ExecutorRun_hook", qd1)),
+                eq(&("ExecutorRun_hook", qd2)),
+                eq(&("ExecutorFinish_hook", qd1)),
+                eq(&("ExecutorEnd_hook", qd1)),
+                eq(&("ExecutorFinish_hook", qd2)),
+                eq(&("ExecutorEnd_hook", qd2)),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn aborted_transaction_with_open_cursor_skips_executor_end() -> Result<()> {
+        let filename = "aborted_transaction_with_open_cursor_skips_executor_end";
+        let mut client = super::setup_test(filename);
+        super::clear_trace(filename);
+
+        client.simple_query("BEGIN")?;
+        client.simple_query("DECLARE c CURSOR FOR SELECT 1")?;
+        assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
+        client.check_connection()?;
+        client.simple_query("ROLLBACK")?;
+
+        let trace = super::read_trace(filename);
+        verify_that!(
+            trace,
+            all!(
+                contains(eq(&("ExecutorStart_hook", "start"))),
+                contains(eq(&("xact_callback", "ABORT"))),
+                not(contains(eq(&("ExecutorEnd_hook", "start")))),
+            )
+        )
+    }
 }
