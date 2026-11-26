@@ -499,6 +499,109 @@ mod tests {
         )
     }
 
+    /// Verifies extended-query offsets with leading comments and trailing semicolons across PG versions.
+    ///
+    /// - v18+ advances `stmt_location` past leading whitespace/comments (e.g. `loc=11`), whereas
+    ///   v13–17 keep `loc=0` including the leading comment.
+    /// - With a trailing semicolon, `len` ends before `;`; without `;`, `len=0` runs to EOF.
+    #[pgrx::pg_test]
+    fn extended_query_leading_comment_and_semicolon() -> Result<()> {
+        let filename = "extended_query_leading_comment_and_semicolon";
+        let mut client = super::setup_test(filename);
+
+        // 1. Leading comment, no semicolon.
+        super::clear_trace(filename);
+        client.query("/* tp=1 */ SELECT $1::int", &[&1i32])?;
+        std::cfg_select! {
+            any(
+                feature = "pg13",
+                feature = "pg14",
+                feature = "pg15",
+                feature = "pg16",
+                feature = "pg17",
+            ) => {
+                verify_that!(
+                    pipeline_starts(filename),
+                    elements_are![
+                        eq(&"post_parse_analyze_hook\tstart\tloc=0 len=0 sql=\"/* tp=1 */ SELECT $1::int\""),
+                        eq(&"planner_hook\tstart\tloc=0 len=0 sql=\"/* tp=1 */ SELECT $1::int\""),
+                        eq(&"ExecutorStart_hook\tstart\tloc=0 len=0 sql=\"/* tp=1 */ SELECT $1::int\""),
+                    ]
+                )?;
+            }
+            _ => {
+                verify_that!(
+                    pipeline_starts(filename),
+                    elements_are![
+                        eq(&"post_parse_analyze_hook\tstart\tloc=11 len=0 sql=\"/* tp=1 */ SELECT $1::int\""),
+                        eq(&"planner_hook\tstart\tloc=11 len=0 sql=\"/* tp=1 */ SELECT $1::int\""),
+                        eq(&"ExecutorStart_hook\tstart\tloc=11 len=0 sql=\"/* tp=1 */ SELECT $1::int\""),
+                    ]
+                )?;
+            }
+        }
+
+        // 2. Leading comment + trailing semicolon.
+        super::clear_trace(filename);
+        client.query("/* tp=1 */ SELECT $1::int;", &[&1i32])?;
+        std::cfg_select! {
+            any(
+                feature = "pg13",
+                feature = "pg14",
+                feature = "pg15",
+                feature = "pg16",
+                feature = "pg17",
+            ) => {
+                verify_that!(
+                    pipeline_starts(filename),
+                    elements_are![
+                        eq(&"post_parse_analyze_hook\tstart\tloc=0 len=25 sql=\"/* tp=1 */ SELECT $1::int;\""),
+                        eq(&"planner_hook\tstart\tloc=0 len=25 sql=\"/* tp=1 */ SELECT $1::int;\""),
+                        eq(&"ExecutorStart_hook\tstart\tloc=0 len=25 sql=\"/* tp=1 */ SELECT $1::int;\""),
+                    ]
+                )?;
+            }
+            _ => {
+                verify_that!(
+                    pipeline_starts(filename),
+                    elements_are![
+                        eq(&"post_parse_analyze_hook\tstart\tloc=11 len=14 sql=\"/* tp=1 */ SELECT $1::int;\""),
+                        eq(&"planner_hook\tstart\tloc=11 len=14 sql=\"/* tp=1 */ SELECT $1::int;\""),
+                        eq(&"ExecutorStart_hook\tstart\tloc=11 len=14 sql=\"/* tp=1 */ SELECT $1::int;\""),
+                    ]
+                )?;
+            }
+        }
+
+        // 3. Trailing comment before semicolon.
+        super::clear_trace(filename);
+        client.query("SELECT $1::int /* tp=1 */;", &[&1i32])?;
+        verify_that!(
+            pipeline_starts(filename),
+            elements_are![
+                eq(
+                    &"post_parse_analyze_hook\tstart\tloc=0 len=25 sql=\"SELECT $1::int /* tp=1 */;\""
+                ),
+                eq(&"planner_hook\tstart\tloc=0 len=25 sql=\"SELECT $1::int /* tp=1 */;\""),
+                eq(&"ExecutorStart_hook\tstart\tloc=0 len=25 sql=\"SELECT $1::int /* tp=1 */;\""),
+            ]
+        )?;
+
+        // 4. Trailing comment after semicolon.
+        super::clear_trace(filename);
+        client.query("SELECT $1::int; /* tp=1 */", &[&1i32])?;
+        verify_that!(
+            pipeline_starts(filename),
+            elements_are![
+                eq(
+                    &"post_parse_analyze_hook\tstart\tloc=0 len=14 sql=\"SELECT $1::int; /* tp=1 */\""
+                ),
+                eq(&"planner_hook\tstart\tloc=0 len=14 sql=\"SELECT $1::int; /* tp=1 */\""),
+                eq(&"ExecutorStart_hook\tstart\tloc=0 len=14 sql=\"SELECT $1::int; /* tp=1 */\""),
+            ]
+        )
+    }
+
     /// Verifies offsets for a single statement lacking a terminating semicolon.
     ///
     /// When no semicolon is present in simple query mode, Postgres leaves `len=0`.
