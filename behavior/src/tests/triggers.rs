@@ -243,4 +243,297 @@ mod tests {
             ]
         )
     }
+
+    fn trigger_depth_events(filename: &str) -> Vec<(&'static str, &'static str, i32)> {
+        super::read_trace_rows(filename)
+            .into_iter()
+            .filter_map(|row| {
+                let trigger_depth: i32 = row.trigger_depth.parse().ok()?;
+
+                matches!(
+                    row.hook,
+                    "emit_log_hook"
+                        | "ExecutorStart_hook"
+                        | "ExecutorEnd_hook"
+                        | "ProcessUtility_hook"
+                        | "subxact_callback"
+                        | "xact_callback"
+                )
+                .then_some((row.hook, row.phase, trigger_depth))
+            })
+            .collect()
+    }
+
+    #[pgrx::pg_test]
+    fn pg_trigger_depth_tracks_dml_cascading_utility_and_function_calls() -> Result<()> {
+        let filename = "pg_trigger_depth_tracks_dml_cascading_utility_and_function_calls";
+        let mut client = super::setup_test(filename);
+
+        client.simple_query(
+            "CREATE TEMP TABLE t_td_a (id int);
+             CREATE TEMP TABLE t_td_b (id int);
+             CREATE TEMP TABLE t_td_c (id int);
+             CREATE OR REPLACE FUNCTION fn_td_helper() RETURNS void LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM 1;
+             END;
+             $$;
+             CREATE OR REPLACE FUNCTION fn_td_b() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 INSERT INTO t_td_c VALUES (NEW.id);
+                 RETURN NEW;
+             END;
+             $$;
+             CREATE TRIGGER tr_td_b BEFORE INSERT ON t_td_b
+                 FOR EACH ROW EXECUTE FUNCTION fn_td_b();
+             CREATE OR REPLACE FUNCTION fn_td_a() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 SET LOCAL work_mem = '8MB';
+                 PERFORM fn_td_helper();
+                 INSERT INTO t_td_b VALUES (NEW.id);
+                 RETURN NEW;
+             END;
+             $$;
+             CREATE TRIGGER tr_td_a BEFORE INSERT ON t_td_a
+                 FOR EACH ROW EXECUTE FUNCTION fn_td_a();",
+        )?;
+
+        // Subcase A: Plain PL/pgSQL function call leaves MyTriggerDepth at 0.
+        super::clear_trace(filename);
+        client.simple_query("SELECT fn_td_helper()")?;
+        let plain_events = trigger_depth_events(filename);
+        verify_that!(
+            plain_events,
+            elements_are![
+                eq(&("emit_log_hook", "entry", 0)),
+                eq(&("ExecutorStart_hook", "start", 0)),
+                eq(&("ExecutorStart_hook", "end", 0)),
+                // Inner PERFORM 1 inside fn_td_helper
+                eq(&("ExecutorStart_hook", "start", 0)),
+                eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorEnd_hook", "start", 0)),
+                eq(&("ExecutorEnd_hook", "end", 0)),
+                // Outer SELECT finishes
+                eq(&("ExecutorEnd_hook", "start", 0)),
+                eq(&("ExecutorEnd_hook", "end", 0)),
+                eq(&("xact_callback", "PRE_COMMIT", 0)),
+                eq(&("xact_callback", "COMMIT", 0)),
+            ]
+        )?;
+
+        // Subcase B: Cascading DML triggers increment pg_trigger_depth(NULL) across utility, helper function, and nested triggers.
+        super::clear_trace(filename);
+        client.simple_query("INSERT INTO t_td_a VALUES (1)")?;
+        let cascade_events = trigger_depth_events(filename);
+        client.simple_query(
+            "DROP FUNCTION fn_td_a() CASCADE;
+             DROP FUNCTION fn_td_b() CASCADE;
+             DROP FUNCTION fn_td_helper();",
+        )?;
+
+        verify_that!(
+            cascade_events,
+            elements_are![
+                // Outer INSERT INTO t_td_a (depth = 0)
+                eq(&("emit_log_hook", "entry", 0)),
+                eq(&("ExecutorStart_hook", "start", 0)),
+                eq(&("ExecutorStart_hook", "end", 0)),
+                // Inside tr_td_a (depth = 1): SET LOCAL work_mem
+                eq(&("ProcessUtility_hook", "start", 1)),
+                eq(&("ProcessUtility_hook", "end", 1)),
+                // Inside tr_td_a (depth = 1): PERFORM fn_td_helper() and its inner PERFORM 1
+                eq(&("ExecutorStart_hook", "start", 1)),
+                eq(&("ExecutorStart_hook", "end", 1)),
+                eq(&("ExecutorStart_hook", "start", 1)),
+                eq(&("ExecutorStart_hook", "end", 1)),
+                eq(&("ExecutorEnd_hook", "start", 1)),
+                eq(&("ExecutorEnd_hook", "end", 1)),
+                eq(&("ExecutorEnd_hook", "start", 1)),
+                eq(&("ExecutorEnd_hook", "end", 1)),
+                // Inside tr_td_a (depth = 1): INSERT INTO t_td_b starts at depth 1
+                eq(&("ExecutorStart_hook", "start", 1)),
+                eq(&("ExecutorStart_hook", "end", 1)),
+                // Inside cascading tr_td_b (depth = 2): INSERT INTO t_td_c
+                eq(&("ExecutorStart_hook", "start", 2)),
+                eq(&("ExecutorStart_hook", "end", 2)),
+                eq(&("ExecutorEnd_hook", "start", 2)),
+                eq(&("ExecutorEnd_hook", "end", 2)),
+                // Back in tr_td_a (depth = 1): INSERT INTO t_td_b ends
+                eq(&("ExecutorEnd_hook", "start", 1)),
+                eq(&("ExecutorEnd_hook", "end", 1)),
+                // Outer INSERT INTO t_td_a ends (depth = 0)
+                eq(&("ExecutorEnd_hook", "start", 0)),
+                eq(&("ExecutorEnd_hook", "end", 0)),
+                eq(&("xact_callback", "PRE_COMMIT", 0)),
+                eq(&("xact_callback", "COMMIT", 0)),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn pg_trigger_depth_unwinds_on_error_and_caught_exception() -> Result<()> {
+        let filename = "pg_trigger_depth_unwinds_on_error_and_caught_exception";
+        let mut client = super::setup_test(filename);
+
+        client.simple_query(
+            "CREATE TEMP TABLE t_td_err (id int);
+             CREATE OR REPLACE FUNCTION fn_td_err() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 RAISE WARNING 'trigger warn';
+                 RAISE EXCEPTION 'trigger boom';
+             END;
+             $$;
+             CREATE TRIGGER tr_td_err BEFORE INSERT ON t_td_err
+                 FOR EACH ROW EXECUTE FUNCTION fn_td_err();",
+        )?;
+
+        // Subcase A: Uncaught error inside DML trigger: inline WARNING sees depth 1,
+        // while ERROR in PostgresMain PG_CATCH and xact_callback(ABORT) run after PG_FINALLY decrements MyTriggerDepth to 0.
+        super::clear_trace(filename);
+        assert_that!(
+            client.simple_query("INSERT INTO t_td_err VALUES (1)"),
+            err(anything())
+        );
+        client.check_connection()?;
+        client.simple_query("SELECT 1")?;
+        let uncaught_events = trigger_depth_events(filename);
+
+        verify_that!(
+            uncaught_events,
+            elements_are![
+                eq(&("emit_log_hook", "entry", 0)), // LOG: statement
+                eq(&("ExecutorStart_hook", "start", 0)),
+                eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("emit_log_hook", "entry", 1)), // WARNING inside trigger
+                eq(&("emit_log_hook", "entry", 0)), // ERROR logged after PG_FINALLY unwind
+                eq(&("xact_callback", "ABORT", 0)),
+                // Recovery SELECT 1 stays at depth 0
+                eq(&("emit_log_hook", "entry", 0)),
+                eq(&("ExecutorStart_hook", "start", 0)),
+                eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorEnd_hook", "start", 0)),
+                eq(&("ExecutorEnd_hook", "end", 0)),
+                eq(&("xact_callback", "PRE_COMMIT", 0)),
+                eq(&("xact_callback", "COMMIT", 0)),
+            ]
+        )?;
+
+        // Subcase B: Error inside DML trigger caught by outer PL/pgSQL EXCEPTION block unwinds to 0 before ABORT_SUB and handler.
+        super::clear_trace(filename);
+        client.simple_query(
+            "DO $$
+             BEGIN
+                 BEGIN
+                     INSERT INTO t_td_err VALUES (1);
+                 EXCEPTION WHEN OTHERS THEN
+                     PERFORM 1;
+                 END;
+             END;
+             $$",
+        )?;
+        let caught_events = trigger_depth_events(filename);
+        client.simple_query("DROP FUNCTION fn_td_err() CASCADE")?;
+
+        verify_that!(
+            caught_events,
+            elements_are![
+                eq(&("emit_log_hook", "entry", 0)),
+                eq(&("ProcessUtility_hook", "start", 0)),
+                eq(&("subxact_callback", "START_SUB", 0)),
+                eq(&("ExecutorStart_hook", "start", 0)),
+                eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("emit_log_hook", "entry", 1)), // WARNING inside trigger
+                eq(&("subxact_callback", "ABORT_SUB", 0)),
+                // EXCEPTION handler PERFORM 1 runs at depth 0
+                eq(&("ExecutorStart_hook", "start", 0)),
+                eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorEnd_hook", "start", 0)),
+                eq(&("ExecutorEnd_hook", "end", 0)),
+                eq(&("ProcessUtility_hook", "end", 0)),
+                eq(&("xact_callback", "PRE_COMMIT", 0)),
+                eq(&("xact_callback", "COMMIT", 0)),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn pg_trigger_depth_in_deferred_constraint_trigger_and_event_trigger() -> Result<()> {
+        let filename = "pg_trigger_depth_in_deferred_constraint_trigger_and_event_trigger";
+        let mut client = super::setup_test(filename);
+
+        // Subcase A: Deferred constraint trigger executes at COMMIT after ProcessUtility(end) with depth = 1.
+        client.simple_query(
+            "CREATE TEMP TABLE t_td_def (id int);
+             CREATE OR REPLACE FUNCTION fn_td_def() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM 1;
+                 RETURN NULL;
+             END;
+             $$;
+             CREATE CONSTRAINT TRIGGER tr_td_def AFTER INSERT ON t_td_def
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fn_td_def();",
+        )?;
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        client.simple_query("INSERT INTO t_td_def VALUES (1)")?;
+        client.simple_query("COMMIT")?;
+        let deferred_events = trigger_depth_events(filename);
+        client.simple_query("DROP FUNCTION fn_td_def() CASCADE")?;
+
+        verify_that!(
+            deferred_events,
+            elements_are![
+                // BEGIN
+                eq(&("emit_log_hook", "entry", 0)),
+                eq(&("ProcessUtility_hook", "start", 0)),
+                eq(&("ProcessUtility_hook", "end", 0)),
+                // INSERT INTO t_td_def
+                eq(&("emit_log_hook", "entry", 0)),
+                eq(&("ExecutorStart_hook", "start", 0)),
+                eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorEnd_hook", "start", 0)),
+                eq(&("ExecutorEnd_hook", "end", 0)),
+                // COMMIT utility finishes at depth 0, then deferred constraint trigger fires at depth 1
+                eq(&("emit_log_hook", "entry", 0)),
+                eq(&("ProcessUtility_hook", "start", 0)),
+                eq(&("ProcessUtility_hook", "end", 0)),
+                eq(&("ExecutorStart_hook", "start", 1)),
+                eq(&("ExecutorStart_hook", "end", 1)),
+                eq(&("ExecutorEnd_hook", "start", 1)),
+                eq(&("ExecutorEnd_hook", "end", 1)),
+                eq(&("xact_callback", "PRE_COMMIT", 0)),
+                eq(&("xact_callback", "COMMIT", 0)),
+            ]
+        )?;
+
+        // Subcase B: Event trigger (ddl_command_start) does not increment MyTriggerDepth.
+        client.simple_query(
+            "CREATE OR REPLACE FUNCTION fn_td_evt() RETURNS event_trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM 1;
+             END;
+             $$;
+             CREATE EVENT TRIGGER tr_td_evt ON ddl_command_start EXECUTE FUNCTION fn_td_evt();",
+        )?;
+        super::clear_trace(filename);
+        client.simple_query("CREATE TEMP TABLE t_td_evt_target (id int)")?;
+        let evt_events = trigger_depth_events(filename);
+        client.simple_query("DROP EVENT TRIGGER tr_td_evt; DROP FUNCTION fn_td_evt();")?;
+
+        verify_that!(
+            evt_events,
+            elements_are![
+                eq(&("emit_log_hook", "entry", 0)),
+                eq(&("ProcessUtility_hook", "start", 0)),
+                // Inner PERFORM 1 inside event trigger still sees depth = 0
+                eq(&("ExecutorStart_hook", "start", 0)),
+                eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorEnd_hook", "start", 0)),
+                eq(&("ExecutorEnd_hook", "end", 0)),
+                eq(&("ProcessUtility_hook", "end", 0)),
+                eq(&("xact_callback", "PRE_COMMIT", 0)),
+                eq(&("xact_callback", "COMMIT", 0)),
+            ]
+        )
+    }
 }
