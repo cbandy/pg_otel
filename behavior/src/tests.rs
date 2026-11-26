@@ -8,6 +8,8 @@ mod debug_query_string;
 mod dml;
 mod errors;
 mod explain;
+mod guc;
+mod parallel;
 mod prepared;
 mod statement_offsets;
 mod transaction_state;
@@ -33,6 +35,7 @@ struct TraceRow {
     tx_aborted: &'static str,
     tx_sub: &'static str,
     tx_subxid: &'static str,
+    worker: &'static str,
     dqs: &'static str,
     details: &'static str,
 }
@@ -50,7 +53,7 @@ fn read_trace_rows(filename: &str) -> Vec<TraceRow> {
     content
         .lines()
         .filter_map(|line| {
-            let mut parts = line.splitn(11, '\t');
+            let mut parts = line.splitn(12, '\t');
             let pid = parts.next()?;
             let _seq = parts.next()?;
             Some(TraceRow {
@@ -62,6 +65,7 @@ fn read_trace_rows(filename: &str) -> Vec<TraceRow> {
                 tx_aborted: parts.next()?,
                 tx_sub: parts.next()?,
                 tx_subxid: parts.next()?,
+                worker: parts.next()?,
                 dqs: parts.next()?,
                 details: parts.next()?,
             })

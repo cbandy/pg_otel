@@ -19,12 +19,48 @@ mod tests;
 pgrx::pg_module_magic!(name, version);
 
 static SEQUENCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+static GUC_GUC_PARAM: pgrx::guc::GucSetting<Option<ffi::CString>> =
+    pgrx::guc::GucSetting::<Option<ffi::CString>>::new(None);
 static GUC_TRACE_FILE: pgrx::guc::GucSetting<Option<ffi::CString>> =
     pgrx::guc::GucSetting::<Option<ffi::CString>>::new(None);
 
 #[allow(non_snake_case)]
 #[pgrx::pg_guard]
 pub extern "C-unwind" fn _PG_init() {
+    unsafe {
+        pgrx::guc::GucRegistry::define_string_guc_with_hooks(
+            c"behavior.guc_param",
+            c"",
+            c"",
+            &GUC_GUC_PARAM,
+            pgrx::guc::GucContext::Userset,
+            pgrx::guc::GucFlags::empty(),
+            Some(check_guc_param),
+            None,
+            None,
+        );
+
+        #[pgrx::pg_guc_hook(check)]
+        fn check_guc_param(
+            value: Option<ffi::CString>,
+            source: pg_sys::GucSource::Type,
+        ) -> Result<(), pgrx::guc::GucCheckError> {
+            let val_str = value
+                .as_deref()
+                .map(|s| s.to_string_lossy())
+                .filter(|s| !s.is_empty());
+            log_event(
+                "guc_check_hook",
+                guc_source_name(source),
+                &format!("value={}", format_opt_str(val_str.as_deref())),
+            );
+            if value.as_deref() == Some(c"reject") {
+                return Err(pgrx::guc::GucCheckError::default().with_detail("rejected by behavior"));
+            }
+            Ok(())
+        }
+    }
+
     pgrx::guc::GucRegistry::define_string_guc(
         c"behavior.trace_file",
         c"",
@@ -65,7 +101,7 @@ pub extern "C-unwind" fn _PG_init() {
 
         #[pgrx::pg_guard]
         unsafe extern "C-unwind" fn emit_log_hook(edata: *mut pg_sys::ErrorData) {
-            if let Some(err) = unsafe { edata.as_mut() } {
+            let elevel = if let Some(err) = unsafe { edata.as_mut() } {
                 let message = if !err.message.is_null() {
                     unsafe { ffi::CStr::from_ptr(err.message).to_string_lossy() }
                 } else {
@@ -74,16 +110,23 @@ pub extern "C-unwind" fn _PG_init() {
                 let sqlstate = unsafe {
                     ffi::CStr::from_ptr(pg_sys::unpack_sql_state(err.sqlerrcode)).to_string_lossy()
                 };
-                log_event(
-                    "emit_log_hook",
-                    "entry",
-                    &format!(
-                        "elevel={} sqlstate={} message={:?}",
-                        err.elevel,
-                        sqlstate.as_ref(),
-                        message.as_ref()
-                    ),
-                );
+                let mut parts = vec![
+                    format!("elevel={}", err.elevel),
+                    format!("sqlstate={}", sqlstate.as_ref()),
+                ];
+                if let Some(param) = guc_string(&GUC_GUC_PARAM) {
+                    parts.push(format!("guc_param={param:?}"));
+                }
+                parts.push(format!("message={:?}", message.as_ref()));
+                log_event("emit_log_hook", "entry", &parts.join(" "));
+                Some(err.elevel)
+            } else {
+                None
+            };
+            if elevel.is_some_and(|lvl| lvl >= pg_sys::PGERROR as i32)
+                && guc_string(&GUC_GUC_PARAM).as_deref() == Some("clear_on_emit_log")
+            {
+                set_guc_session(c"behavior.guc_param", c"");
             }
             if let Some(next) = unsafe { HOOK_EMIT_LOG } {
                 unsafe { pg_sys::ffi::pg_guard_ffi_boundary(|| next(edata)) };
@@ -148,14 +191,17 @@ pub extern "C-unwind" fn _PG_init() {
             //
             // If these assertions fail, investigate third-party extensions or custom backend code
             // that may have allocated a raw QueryDesc without CreateQueryDesc() or PortalDefineQuery().
-            let qd =
-                unsafe { query.as_ref() }.expect("ExecutorEnd_hook: expected QueryDesc not null");
-            unsafe { qd.plannedstmt.as_ref() }
-                .expect("ExecutorEnd_hook: expected plannedstmt not null");
-            assert!(
-                !qd.sourceText.is_null(),
-                "ExecutorEnd_hook: expected sourceText not null"
-            );
+            let parallel_mode = {
+                let qd = unsafe { query.as_ref() }
+                    .expect("ExecutorEnd_hook: expected QueryDesc not null");
+                let pstmt = unsafe { qd.plannedstmt.as_ref() }
+                    .expect("ExecutorEnd_hook: expected plannedstmt not null");
+                assert!(
+                    !qd.sourceText.is_null(),
+                    "ExecutorEnd_hook: expected sourceText not null"
+                );
+                pstmt.parallelModeNeeded
+            };
 
             let details = unsafe { query_desc_offsets(query) };
             log_event("ExecutorEnd_hook", "start", &details);
@@ -163,6 +209,12 @@ pub extern "C-unwind" fn _PG_init() {
                 unsafe { pg_sys::ffi::pg_guard_ffi_boundary(|| next(query)) };
             } else {
                 unsafe { pg_sys::standard_ExecutorEnd(query) };
+            }
+            if unsafe { pg_sys::ParallelWorkerNumber } < 0
+                && parallel_mode
+                && guc_string(&GUC_GUC_PARAM).as_deref() == Some("propagated_by_executor_start")
+            {
+                set_guc_session(c"behavior.guc_param", c"");
             }
             log_event("ExecutorEnd_hook", "end", "");
         }
@@ -248,17 +300,31 @@ pub extern "C-unwind" fn _PG_init() {
             //
             // If these assertions fail, investigate third-party extensions or custom backend code
             // that may have allocated a raw QueryDesc without CreateQueryDesc() or PortalDefineQuery().
-            let qd =
-                unsafe { query.as_ref() }.expect("ExecutorStart_hook: expected QueryDesc not null");
-            unsafe { qd.plannedstmt.as_ref() }
-                .expect("ExecutorStart_hook: expected plannedstmt not null");
-            assert!(
-                !qd.sourceText.is_null(),
-                "ExecutorStart_hook: expected sourceText not null"
-            );
+            let parallel_mode = {
+                let qd = unsafe { query.as_ref() }
+                    .expect("ExecutorStart_hook: expected QueryDesc not null");
+                let pstmt = unsafe { qd.plannedstmt.as_ref() }
+                    .expect("ExecutorStart_hook: expected plannedstmt not null");
+                assert!(
+                    !qd.sourceText.is_null(),
+                    "ExecutorStart_hook: expected sourceText not null"
+                );
+                pstmt.parallelModeNeeded
+            };
+
+            if unsafe { pg_sys::ParallelWorkerNumber } < 0
+                && parallel_mode
+                && guc_string(&GUC_GUC_PARAM).as_deref() == Some("propagate_on_executor_start")
+            {
+                set_guc_session(c"behavior.guc_param", c"propagated_by_executor_start");
+            }
 
             let details = unsafe { query_desc_offsets(query) };
             log_event("ExecutorStart_hook", "start", &details);
+
+            if guc_string(&GUC_GUC_PARAM).as_deref() == Some("clear_on_executor_start") {
+                set_guc_session(c"behavior.guc_param", c"");
+            }
             if let Some(next) = unsafe { HOOK_EXECUTOR_START } {
                 unsafe { pg_sys::ffi::pg_guard_ffi_boundary(|| next(query, eflags)) };
             } else {
@@ -427,17 +493,20 @@ pub extern "C-unwind" fn _PG_init() {
                     //
                     // If these assertions fail, investigate third-party extensions or custom backend code
                     // invoking ProcessUtility / standard_ProcessUtility directly with null pointers.
-                    let pstmt = unsafe { ps.as_ref() }
-                        .expect("ProcessUtility_hook: expected PlannedStmt not null");
-                    unsafe { pstmt.utilityStmt.as_ref() }
-                        .expect("ProcessUtility_hook: expected utilityStmt not null");
-                    assert!(
-                        !qs.is_null(),
-                        "ProcessUtility_hook: expected queryString not null"
-                    );
+                    {
+                        let pstmt = unsafe { ps.as_ref() }
+                            .expect("ProcessUtility_hook: expected PlannedStmt not null");
+                        unsafe { pstmt.utilityStmt.as_ref() }
+                            .expect("ProcessUtility_hook: expected utilityStmt not null");
+                        assert!(
+                            !qs.is_null(),
+                            "ProcessUtility_hook: expected queryString not null"
+                        );
+                    }
 
                     let details = unsafe { planned_stmt_offsets(ps, qs) };
                     log_event("ProcessUtility_hook", "start", &details);
+                    unsafe { on_process_utility_start(ps) };
                     if let Some(next) = unsafe { HOOK_PROCESS_UTILITY } {
                         unsafe { pg_sys::ffi::pg_guard_ffi_boundary(|| next(ps, qs, puc, pl, qe, dr, qc)) };
                     } else {
@@ -466,17 +535,20 @@ pub extern "C-unwind" fn _PG_init() {
                     //
                     // If any of these assertions fail, investigate third-party extensions or custom backend code
                     // invoking ProcessUtility / standard_ProcessUtility directly with null pointers.
-                    let pstmt = unsafe { ps.as_ref() }
-                        .expect("ProcessUtility_hook: expected PlannedStmt not null");
-                    unsafe { pstmt.utilityStmt.as_ref() }
-                        .expect("ProcessUtility_hook: expected utilityStmt not null");
-                    assert!(
-                        !qs.is_null(),
-                        "ProcessUtility_hook: expected queryString not null"
-                    );
+                    {
+                        let pstmt = unsafe { ps.as_ref() }
+                            .expect("ProcessUtility_hook: expected PlannedStmt not null");
+                        unsafe { pstmt.utilityStmt.as_ref() }
+                            .expect("ProcessUtility_hook: expected utilityStmt not null");
+                        assert!(
+                            !qs.is_null(),
+                            "ProcessUtility_hook: expected queryString not null"
+                        );
+                    }
 
                     let details = unsafe { planned_stmt_offsets(ps, qs) };
                     log_event("ProcessUtility_hook", "start", &details);
+                    unsafe { on_process_utility_start(ps) };
                     if let Some(next) = unsafe { HOOK_PROCESS_UTILITY } {
                         unsafe { pg_sys::ffi::pg_guard_ffi_boundary(|| next(ps, qs, ro, puc, pl, qe, dr, qc)) };
                     } else {
@@ -505,11 +577,11 @@ pub extern "C-unwind" fn _PG_init() {
                 SUBXACT_EVENT_ABORT_SUB => "ABORT_SUB",
                 _ => "OTHER_SUB",
             };
-            log_event(
-                "subxact_callback",
-                name,
-                &format!("sub_id={sub_id} parent_sub_id={parent_sub_id}"),
-            );
+            let mut details = format!("sub_id={sub_id} parent_sub_id={parent_sub_id}");
+            if let Some(param) = guc_string(&GUC_GUC_PARAM) {
+                details.push_str(&format!(" guc_param={param:?}"));
+            }
+            log_event("subxact_callback", name, &details);
         }
     }
 
@@ -533,36 +605,129 @@ pub extern "C-unwind" fn _PG_init() {
                 XACT_EVENT_PREPARE => "PREPARE",
                 _ => "OTHER",
             };
-            log_event("xact_callback", name, "");
+            let details =
+                guc_string(&GUC_GUC_PARAM).map_or_else(String::new, |p| format!("guc_param={p:?}"));
+            log_event("xact_callback", name, &details);
+        }
+    }
+}
+
+fn guc_string(guc: &pgrx::guc::GucSetting<Option<ffi::CString>>) -> Option<String> {
+    guc.get()
+        .as_deref()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn format_opt_str(val: Option<&str>) -> String {
+    val.map_or_else(|| "none".to_string(), |s| format!("{s:?}"))
+}
+
+fn set_guc_session(name: &ffi::CStr, value: &ffi::CStr) {
+    unsafe {
+        pg_sys::set_config_option(
+            name.as_ptr(),
+            value.as_ptr(),
+            pg_sys::GucContext::PGC_INTERNAL,
+            pg_sys::GucSource::PGC_S_SESSION,
+            pg_sys::GucAction::GUC_ACTION_SET,
+            true,
+            pg_sys::PGERROR as i32,
+            false,
+        );
+    }
+}
+
+fn guc_source_name(source: pg_sys::GucSource::Type) -> &'static str {
+    use pg_sys::GucSource::*;
+    match source {
+        PGC_S_DEFAULT => "PGC_S_DEFAULT",
+        PGC_S_DYNAMIC_DEFAULT => "PGC_S_DYNAMIC_DEFAULT",
+        PGC_S_ENV_VAR => "PGC_S_ENV_VAR",
+        PGC_S_FILE => "PGC_S_FILE",
+        PGC_S_ARGV => "PGC_S_ARGV",
+        PGC_S_GLOBAL => "PGC_S_GLOBAL",
+        PGC_S_DATABASE => "PGC_S_DATABASE",
+        PGC_S_USER => "PGC_S_USER",
+        PGC_S_DATABASE_USER => "PGC_S_DATABASE_USER",
+        PGC_S_CLIENT => "PGC_S_CLIENT",
+        PGC_S_OVERRIDE => "PGC_S_OVERRIDE",
+        PGC_S_INTERACTIVE => "PGC_S_INTERACTIVE",
+        PGC_S_TEST => "PGC_S_TEST",
+        PGC_S_SESSION => "PGC_S_SESSION",
+        _ => "PGC_S_UNKNOWN",
+    }
+}
+
+unsafe fn on_process_utility_start(ps: *mut pg_sys::PlannedStmt) {
+    use pg_sys::PgNode;
+
+    if guc_string(&GUC_GUC_PARAM).as_deref() == Some("clear_on_utility") {
+        let is_commit_or_rollback = unsafe {
+            (*(*ps).utilityStmt)
+                .try_as::<pg_sys::TransactionStmt>()
+                .is_some_and(|x| {
+                    matches!(
+                        x.kind,
+                        pg_sys::TransactionStmtKind::TRANS_STMT_COMMIT
+                            | pg_sys::TransactionStmtKind::TRANS_STMT_ROLLBACK
+                    )
+                })
+        };
+        if is_commit_or_rollback {
+            set_guc_session(c"behavior.guc_param", c"");
         }
     }
 }
 
 unsafe fn query_desc_offsets(query: *mut pg_sys::QueryDesc) -> String {
     let qd = unsafe { query.as_ref() };
+    let pstmt = qd.and_then(|q| unsafe { q.plannedstmt.as_ref() });
+    let mut parts = vec![format!("qd={query:p}")];
+    if let Some(p) = pstmt {
+        parts.push(format!("parallel_mode={}", p.parallelModeNeeded));
+    }
+    if let Some(param) = guc_string(&GUC_GUC_PARAM) {
+        parts.push(format!("guc_param={param:?}"));
+    }
     let offsets = format_offsets(
-        qd.and_then(|q| unsafe { q.plannedstmt.as_ref() })
-            .map(|p| (p.stmt_location, p.stmt_len)),
+        pstmt.map(|p| (p.stmt_location, p.stmt_len)),
         qd.and_then(|q| {
             (!q.sourceText.is_null())
                 .then(|| unsafe { ffi::CStr::from_ptr(q.sourceText).to_str().ok() })
         })
         .flatten(),
     );
-    if offsets.is_empty() {
-        format!("qd={query:p}")
-    } else {
-        format!("qd={query:p} {offsets}")
+    if !offsets.is_empty() {
+        parts.push(offsets);
     }
+    parts.join(" ")
 }
 
 unsafe fn planned_stmt_offsets(ps: *mut pg_sys::PlannedStmt, qs: *const ffi::c_char) -> String {
-    format_offsets(
-        unsafe { ps.as_ref() }.map(|p| (p.stmt_location, p.stmt_len)),
+    use pg_sys::PgNode;
+
+    let pstmt = unsafe { ps.as_ref() };
+    let mut parts = Vec::new();
+    if let Some(p) = pstmt
+        && !p.utilityStmt.is_null()
+    {
+        let var_set = unsafe { (*p.utilityStmt).is_a(pg_sys::NodeTag::T_VariableSetStmt) };
+        parts.push(format!("var_set={var_set}"));
+    }
+    if let Some(param) = guc_string(&GUC_GUC_PARAM) {
+        parts.push(format!("guc_param={param:?}"));
+    }
+    let offsets = format_offsets(
+        pstmt.map(|p| (p.stmt_location, p.stmt_len)),
         (!qs.is_null())
             .then(|| unsafe { ffi::CStr::from_ptr(qs).to_str().ok() })
             .flatten(),
-    )
+    );
+    if !offsets.is_empty() {
+        parts.push(offsets);
+    }
+    parts.join(" ")
 }
 
 unsafe fn query_offsets(q: *mut pg_sys::Query, qs: *const ffi::c_char) -> String {
@@ -599,6 +764,9 @@ fn format_offsets(loc_len: Option<(i32, i32)>, sql: Option<&str>) -> String {
 }
 
 fn log_event(hook_name: &str, phase: &str, details: &str) {
+    if unsafe { pg_sys::DataDir.is_null() } {
+        return;
+    }
     let data = unsafe { ffi::CStr::from_ptr(pg_sys::DataDir) };
     let next = SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
     let pid = unsafe { pg_sys::MyProcPid };
@@ -607,6 +775,7 @@ fn log_event(hook_name: &str, phase: &str, details: &str) {
     let tx_aborted = unsafe { pg_sys::IsAbortedTransactionBlockState() };
     let tx_sub = unsafe { pg_sys::IsSubTransaction() };
     let tx_subxid = unsafe { pg_sys::GetCurrentSubTransactionId() };
+    let worker = unsafe { pg_sys::ParallelWorkerNumber };
     let dqs = unsafe {
         let ptr = pg_sys::debug_query_string;
         if ptr.is_null() {
@@ -630,7 +799,7 @@ fn log_event(hook_name: &str, phase: &str, details: &str) {
     {
         // Format the line first for an atomic write; `writeln!` does not.
         let line = format!(
-            "{pid}\t{next}\t{hook_name}\t{phase}\t{tx_state}\t{tx_block}\t{tx_aborted}\t{tx_sub}\t{tx_subxid}\t{dqs}\t{details}\n"
+            "{pid}\t{next}\t{hook_name}\t{phase}\t{tx_state}\t{tx_block}\t{tx_aborted}\t{tx_sub}\t{tx_subxid}\t{worker}\t{dqs}\t{details}\n"
         );
         if let Ok(n) = file.write(line.as_bytes()) {
             assert_eq!(n, line.len());

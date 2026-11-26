@@ -869,4 +869,129 @@ mod tests {
             ]
         )
     }
+
+    fn emit_log_and_xact_events(filename: &str) -> Vec<(&'static str, &'static str, &'static str)> {
+        super::read_trace_rows(filename)
+            .into_iter()
+            .filter_map(|row| match row.hook {
+                "emit_log_hook" => {
+                    let elevel = row.details.strip_prefix("elevel=")?.split_once(' ')?.0;
+                    let sqlstate = row.details.split_once("sqlstate=")?.1.split_once(' ')?.0;
+                    Some((row.hook, elevel, sqlstate))
+                }
+                "xact_callback" => Some((row.hook, row.phase, "")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[pgrx::pg_test]
+    fn emit_log_hook_respects_log_min_messages() -> Result<()> {
+        use pgrx::pg_sys;
+
+        let filename = "emit_log_hook_respects_log_min_messages";
+        let mut client = super::setup_test(filename);
+
+        let raise_block = "DO $$
+             BEGIN
+                 RAISE NOTICE 'test notice';
+                 RAISE WARNING 'test warning';
+                 RAISE EXCEPTION 'test error';
+             END;
+             $$";
+
+        // Case 1: log_min_messages = 'notice' passes LOG, NOTICE, WARNING, and ERROR to emit_log_hook.
+        client.simple_query("SET log_min_messages = 'notice'")?;
+        super::clear_trace(filename);
+        assert_that!(client.simple_query(raise_block), err(anything()));
+        client.check_connection()?;
+        verify_that!(
+            emit_log_and_xact_events(filename),
+            elements_are![
+                eq(&("emit_log_hook", &*pg_sys::LOG.to_string(), "00000")),
+                eq(&("emit_log_hook", &*pg_sys::NOTICE.to_string(), "00000")),
+                eq(&("emit_log_hook", &*pg_sys::WARNING.to_string(), "01000")),
+                eq(&("emit_log_hook", &*pg_sys::PGERROR.to_string(), "P0001")),
+                eq(&("xact_callback", "ABORT", "")),
+            ]
+        )?;
+
+        // Case 2: log_min_messages = 'warning' (default) suppresses NOTICE.
+        client.simple_query("SET log_min_messages = 'warning'")?;
+        super::clear_trace(filename);
+        assert_that!(client.simple_query(raise_block), err(anything()));
+        client.check_connection()?;
+        verify_that!(
+            emit_log_and_xact_events(filename),
+            elements_are![
+                eq(&("emit_log_hook", &*pg_sys::LOG.to_string(), "00000")),
+                eq(&("emit_log_hook", &*pg_sys::WARNING.to_string(), "01000")),
+                eq(&("emit_log_hook", &*pg_sys::PGERROR.to_string(), "P0001")),
+                eq(&("xact_callback", "ABORT", "")),
+            ]
+        )?;
+
+        // Case 3: log_min_messages = 'error' suppresses NOTICE and WARNING.
+        client.simple_query("SET log_min_messages = 'error'")?;
+        super::clear_trace(filename);
+        assert_that!(client.simple_query(raise_block), err(anything()));
+        client.check_connection()?;
+        verify_that!(
+            emit_log_and_xact_events(filename),
+            elements_are![
+                eq(&("emit_log_hook", &*pg_sys::LOG.to_string(), "00000")),
+                eq(&("emit_log_hook", &*pg_sys::PGERROR.to_string(), "P0001")),
+                eq(&("xact_callback", "ABORT", "")),
+            ]
+        )?;
+
+        // Case 4: log_min_messages = 'log' keeps LOG (ranks above ERROR) while suppressing ERROR!
+        client.simple_query("SET log_min_messages = 'log'")?;
+        super::clear_trace(filename);
+        assert_that!(client.simple_query(raise_block), err(anything()));
+        client.check_connection()?;
+        verify_that!(
+            emit_log_and_xact_events(filename),
+            elements_are![
+                eq(&("emit_log_hook", &*pg_sys::LOG.to_string(), "00000")),
+                eq(&("xact_callback", "ABORT", "")),
+            ]
+        )?;
+
+        // Pre-executor syntax errors under 'log' run start_xact_command() before pg_parse_query(),
+        // and fail before log_statement runs, so only xact_callback(ABORT) fires with no emit_log_hook.
+        super::clear_trace(filename);
+        assert_that!(client.simple_query("SELECT FROM"), err(anything()));
+        client.check_connection()?;
+        verify_that!(
+            emit_log_and_xact_events(filename),
+            elements_are![eq(&("xact_callback", "ABORT", ""))]
+        )?;
+
+        // Case 5: log_min_messages = 'fatal' suppresses both LOG and ERROR from emit_log_hook.
+        client.simple_query("SET log_min_messages = 'fatal'")?;
+        super::clear_trace(filename);
+        assert_that!(client.simple_query(raise_block), err(anything()));
+        client.check_connection()?;
+        verify_that!(
+            emit_log_and_xact_events(filename),
+            elements_are![eq(&("xact_callback", "ABORT", ""))]
+        )?;
+
+        super::clear_trace(filename);
+        assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
+        client.check_connection()?;
+        verify_that!(
+            emit_log_and_xact_events(filename),
+            elements_are![eq(&("xact_callback", "ABORT", ""))]
+        )?;
+
+        super::clear_trace(filename);
+        assert_that!(client.simple_query("SELECT FROM"), err(anything()));
+        client.check_connection()?;
+        verify_that!(
+            emit_log_and_xact_events(filename),
+            elements_are![eq(&("xact_callback", "ABORT", ""))]
+        )
+    }
 }
