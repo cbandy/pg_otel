@@ -940,4 +940,518 @@ mod tests {
             ]
         )
     }
+
+    #[pgrx::pg_test]
+    fn procedure_and_do_block_commit_and_rollback() -> Result<()> {
+        let filename = "tx_state_procedure_and_do_block_commit_and_rollback";
+        let mut client = super::setup_test(filename);
+
+        client.simple_query(
+            "CREATE OR REPLACE PROCEDURE behavior_tx_ctrl_proc()
+             LANGUAGE plpgsql
+             AS $$
+             BEGIN
+                 PERFORM 1;
+                 COMMIT;
+                 PERFORM 2;
+                 ROLLBACK;
+                 PERFORM 3;
+                 COMMIT AND CHAIN;
+                 PERFORM 4;
+                 ROLLBACK AND CHAIN;
+                 PERFORM 5;
+             END;
+             $$",
+        )?;
+
+        // Subcase A: CALL in autocommit (non-atomic) fires xact_callback mid-procedure via SPI_commit/SPI_rollback
+        // without nested ProcessUtility_hook calls.
+        super::clear_trace(filename);
+        client.simple_query("CALL behavior_tx_ctrl_proc()")?;
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                // PERFORM 1
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                // COMMIT
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+                // PERFORM 2
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                // ROLLBACK
+                eq(&("xact_callback", "ABORT", "")),
+                // PERFORM 3
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                // COMMIT AND CHAIN
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+                // PERFORM 4
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                // ROLLBACK AND CHAIN
+                eq(&("xact_callback", "ABORT", "")),
+                // PERFORM 5
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                // Outer CALL completes and commits
+                eq(&("ProcessUtility_hook", "end", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+            ]
+        )?;
+
+        // Subcase B: DO block in autocommit follows the same pattern.
+        super::clear_trace(filename);
+        client.simple_query(
+            "DO $$
+             BEGIN
+                 PERFORM 1;
+                 COMMIT;
+                 PERFORM 2;
+                 ROLLBACK;
+                 PERFORM 3;
+             END;
+             $$",
+        )?;
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                // PERFORM 1
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                // COMMIT
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+                // PERFORM 2
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                // ROLLBACK
+                eq(&("xact_callback", "ABORT", "")),
+                // PERFORM 3
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                // Outer DO completes and commits
+                eq(&("ProcessUtility_hook", "end", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+            ]
+        )?;
+
+        // Subcase C: CALL inside an explicit BEGIN block fails with 2D000 (invalid transaction termination).
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        assert_that!(
+            client.simple_query("CALL behavior_tx_ctrl_proc()"),
+            err(anything())
+        );
+        client.check_connection()?;
+        client.simple_query("ROLLBACK")?;
+        verify_that!(
+            emit_log_events(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry", "state", false, "00000")),
+                eq(&("emit_log_hook", "entry", "state block", false, "00000")),
+                eq(&("emit_log_hook", "entry", "state block", true, "2D000")),
+                eq(&("xact_callback", "ABORT", "block", false, "")),
+                eq(&("emit_log_hook", "entry", "block aborted", false, "00000")),
+            ]
+        )?;
+
+        client.simple_query("DROP PROCEDURE IF EXISTS behavior_tx_ctrl_proc()")?;
+        Ok(())
+    }
+
+    #[pgrx::pg_test]
+    fn commit_and_rollback_and_chain() -> Result<()> {
+        let filename = "tx_state_commit_and_rollback_and_chain";
+        let mut client = super::setup_test(filename);
+
+        // Subcase A: Active block chaining via COMMIT AND CHAIN and ROLLBACK AND CHAIN.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        client.simple_query("SELECT 1")?;
+        client.simple_query("COMMIT AND CHAIN")?;
+        client.simple_query("SELECT 2")?;
+        client.simple_query("ROLLBACK AND CHAIN")?;
+        client.simple_query("SELECT 3")?;
+        client.simple_query("COMMIT")?;
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                // BEGIN
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // SELECT 1
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ExecutorStart_hook", "start", "state block")),
+                eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorEnd_hook", "start", "state block")),
+                eq(&("ExecutorEnd_hook", "end", "state block")),
+                // COMMIT AND CHAIN
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                eq(&("xact_callback", "PRE_COMMIT", "state block")),
+                eq(&("xact_callback", "COMMIT", "block")),
+                // SELECT 2 immediately runs inside explicit transaction block without BEGIN
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ExecutorStart_hook", "start", "state block")),
+                eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorEnd_hook", "start", "state block")),
+                eq(&("ExecutorEnd_hook", "end", "state block")),
+                // ROLLBACK AND CHAIN
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                eq(&("xact_callback", "ABORT", "block")),
+                // SELECT 3 immediately runs inside explicit transaction block without BEGIN
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ExecutorStart_hook", "start", "state block")),
+                eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorEnd_hook", "start", "state block")),
+                eq(&("ExecutorEnd_hook", "end", "state block")),
+                // COMMIT
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                eq(&("xact_callback", "PRE_COMMIT", "state block")),
+                eq(&("xact_callback", "COMMIT", "block")),
+            ]
+        )?;
+
+        // Subcase B: Aborted block chaining via ROLLBACK AND CHAIN and COMMIT AND CHAIN from TBLOCK_ABORT.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
+        client.check_connection()?;
+        client.simple_query("ROLLBACK AND CHAIN")?;
+        client.simple_query("SELECT 1")?;
+        assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
+        client.check_connection()?;
+        client.simple_query("COMMIT AND CHAIN")?;
+        client.simple_query("SELECT 2")?;
+        client.simple_query("COMMIT")?;
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                // BEGIN
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // First SELECT 1 / 0 (constant-folded in planner before ExecutorStart)
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("xact_callback", "ABORT", "block")),
+                // ROLLBACK AND CHAIN cleans up TBLOCK_ABORT_END without xact_callback and starts TBLOCK_INPROGRESS
+                eq(&("emit_log_hook", "entry", "block aborted")),
+                eq(&("ProcessUtility_hook", "start", "block aborted")),
+                eq(&("ProcessUtility_hook", "end", "block")),
+                // SELECT 1
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ExecutorStart_hook", "start", "state block")),
+                eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorEnd_hook", "start", "state block")),
+                eq(&("ExecutorEnd_hook", "end", "state block")),
+                // Second SELECT 1 / 0 (constant-folded in planner before ExecutorStart)
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("xact_callback", "ABORT", "block")),
+                // COMMIT AND CHAIN cleans up TBLOCK_ABORT_END without xact_callback and starts TBLOCK_INPROGRESS
+                eq(&("emit_log_hook", "entry", "block aborted")),
+                eq(&("ProcessUtility_hook", "start", "block aborted")),
+                eq(&("ProcessUtility_hook", "end", "block")),
+                // SELECT 2
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ExecutorStart_hook", "start", "state block")),
+                eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorEnd_hook", "start", "state block")),
+                eq(&("ExecutorEnd_hook", "end", "state block")),
+                // Final COMMIT
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                eq(&("xact_callback", "PRE_COMMIT", "state block")),
+                eq(&("xact_callback", "COMMIT", "block")),
+            ]
+        )?;
+
+        // Subcase C: COMMIT AND CHAIN / ROLLBACK AND CHAIN outside a transaction block error with 25P01.
+        super::clear_trace(filename);
+        assert_that!(client.simple_query("COMMIT AND CHAIN"), err(anything()));
+        client.check_connection()?;
+        assert_that!(client.simple_query("ROLLBACK AND CHAIN"), err(anything()));
+        client.check_connection()?;
+        verify_that!(
+            emit_log_events(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry", "state", false, "00000")),
+                eq(&("emit_log_hook", "entry", "state", true, "25P01")),
+                eq(&("xact_callback", "ABORT", "", false, "")),
+                eq(&("emit_log_hook", "entry", "state", false, "00000")),
+                eq(&("emit_log_hook", "entry", "state", true, "25P01")),
+                eq(&("xact_callback", "ABORT", "", false, "")),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn two_phase_commit_prepare_commit_and_rollback_prepared() -> Result<()> {
+        let filename = "tx_state_two_phase_commit_prepare_commit_and_rollback_prepared";
+        let mut client = super::setup_test(filename);
+
+        // Subcase A: PREPARE TRANSACTION + COMMIT PREPARED.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        client.simple_query("SELECT 1")?;
+        client.simple_query("PREPARE TRANSACTION 'behavior_2pc_commit'")?;
+        client.simple_query("SELECT 2")?;
+        client.simple_query("COMMIT PREPARED 'behavior_2pc_commit'")?;
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                // BEGIN
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // SELECT 1
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ExecutorStart_hook", "start", "state block")),
+                eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorEnd_hook", "start", "state block")),
+                eq(&("ExecutorEnd_hook", "end", "state block")),
+                // PREPARE TRANSACTION
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                eq(&("xact_callback", "PRE_PREPARE", "state block")),
+                eq(&("xact_callback", "PREPARE", "block")),
+                // SELECT 2 runs at autocommit (not state block)
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+                // COMMIT PREPARED
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+            ]
+        )?;
+
+        // Subcase B: PREPARE TRANSACTION + ROLLBACK PREPARED.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        client.simple_query("SELECT 1")?;
+        client.simple_query("PREPARE TRANSACTION 'behavior_2pc_rollback'")?;
+        client.simple_query("ROLLBACK PREPARED 'behavior_2pc_rollback'")?;
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                // BEGIN
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // SELECT 1
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ExecutorStart_hook", "start", "state block")),
+                eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorEnd_hook", "start", "state block")),
+                eq(&("ExecutorEnd_hook", "end", "state block")),
+                // PREPARE TRANSACTION
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                eq(&("xact_callback", "PRE_PREPARE", "state block")),
+                eq(&("xact_callback", "PREPARE", "block")),
+                // ROLLBACK PREPARED
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+            ]
+        )?;
+
+        // Subcase C: PREPARE TRANSACTION in an aborted transaction block (TBLOCK_ABORT).
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
+        client.check_connection()?;
+        client.simple_query("PREPARE TRANSACTION 'behavior_2pc_aborted'")?;
+        client.simple_query("SELECT 1")?;
+        let aborted_events = tx_lifecycle(filename);
+        let aborted_prepared_count: i64 = client
+            .query_one(
+                "SELECT count(*)::bigint FROM pg_prepared_xacts WHERE gid = 'behavior_2pc_aborted'",
+                &[],
+            )?
+            .get(0);
+        verify_that!(aborted_prepared_count, eq(0))?;
+        verify_that!(
+            aborted_events,
+            elements_are![
+                // BEGIN
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // SELECT 1 / 0 (constant-folded in planner before ExecutorStart)
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("xact_callback", "ABORT", "block")),
+                // PREPARE TRANSACTION ends aborted block cleanly (TBLOCK_ABORT_END) without PREPARE callbacks
+                eq(&("emit_log_hook", "entry", "block aborted")),
+                eq(&("ProcessUtility_hook", "start", "block aborted")),
+                eq(&("ProcessUtility_hook", "end", "block")),
+                // SELECT 1 runs at autocommit
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+            ]
+        )?;
+
+        // Subcase D: PREPARE TRANSACTION outside a transaction block (TBLOCK_STARTED).
+        super::clear_trace(filename);
+        client.simple_query("PREPARE TRANSACTION 'behavior_2pc_no_tx'")?;
+        let no_tx_events = emit_log_events(filename);
+        let no_tx_prepared_count: i64 = client
+            .query_one(
+                "SELECT count(*)::bigint FROM pg_prepared_xacts WHERE gid = 'behavior_2pc_no_tx'",
+                &[],
+            )?
+            .get(0);
+        verify_that!(no_tx_prepared_count, eq(0))?;
+        verify_that!(
+            no_tx_events,
+            elements_are![
+                eq(&("emit_log_hook", "entry", "state", false, "00000")),
+                eq(&("emit_log_hook", "entry", "state", false, "25P01")),
+                eq(&("xact_callback", "PRE_COMMIT", "state", false, "")),
+                eq(&("xact_callback", "COMMIT", "", false, "")),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn redundant_begin_in_active_transaction_warns_and_stays_in_block() -> Result<()> {
+        let filename = "tx_state_redundant_begin_in_active_transaction_warns_and_stays_in_block";
+        let mut client = super::setup_test(filename);
+
+        // Subcase A: BEGIN; BEGIN; SELECT 1; COMMIT; warns (25001) and preserves state block.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        client.simple_query("BEGIN")?;
+        client.simple_query("SELECT 1")?;
+        client.simple_query("COMMIT")?;
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                // First BEGIN
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // Second BEGIN emits warning while keeping state block
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // SELECT 1
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ExecutorStart_hook", "start", "state block")),
+                eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorEnd_hook", "start", "state block")),
+                eq(&("ExecutorEnd_hook", "end", "state block")),
+                // COMMIT
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                eq(&("xact_callback", "PRE_COMMIT", "state block")),
+                eq(&("xact_callback", "COMMIT", "block")),
+            ]
+        )?;
+        verify_that!(
+            emit_log_events(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry", "state", false, "00000")),
+                eq(&("emit_log_hook", "entry", "state block", false, "00000")),
+                eq(&("emit_log_hook", "entry", "state block", false, "25001")),
+                eq(&("emit_log_hook", "entry", "state block", false, "00000")),
+                eq(&("emit_log_hook", "entry", "state block", false, "00000")),
+                eq(&("xact_callback", "PRE_COMMIT", "state block", false, "")),
+                eq(&("xact_callback", "COMMIT", "block", false, "")),
+            ]
+        )?;
+
+        // Subcase B: Aborted block BEGIN; SELECT 1 / 0; BEGIN; ROLLBACK; rejects BEGIN with 25P02 without ProcessUtility_hook.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
+        client.check_connection()?;
+        assert_that!(client.simple_query("BEGIN"), err(anything()));
+        client.check_connection()?;
+        client.simple_query("ROLLBACK")?;
+        verify_that!(
+            emit_log_events(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry", "state", false, "00000")),
+                eq(&("emit_log_hook", "entry", "state block", false, "00000")),
+                eq(&("emit_log_hook", "entry", "state block", true, "22012")),
+                eq(&("xact_callback", "ABORT", "block", false, "")),
+                eq(&("emit_log_hook", "entry", "block aborted", false, "00000")),
+                eq(&("emit_log_hook", "entry", "block aborted", true, "25P02")),
+                eq(&("emit_log_hook", "entry", "block aborted", false, "00000")),
+            ]
+        )?;
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                // BEGIN
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // SELECT 1 / 0 (constant-folded in planner before ExecutorStart)
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("xact_callback", "ABORT", "block")),
+                // Rejected BEGIN never enters ProcessUtility_hook
+                eq(&("emit_log_hook", "entry", "block aborted")),
+                eq(&("emit_log_hook", "entry", "block aborted")),
+                // ROLLBACK transitions TBLOCK_ABORT -> TBLOCK_ABORT_END
+                eq(&("emit_log_hook", "entry", "block aborted")),
+                eq(&("ProcessUtility_hook", "start", "block aborted")),
+                eq(&("ProcessUtility_hook", "end", "block")),
+            ]
+        )
+    }
 }
