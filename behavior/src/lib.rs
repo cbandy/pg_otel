@@ -183,25 +183,7 @@ pub extern "C-unwind" fn _PG_init() {
 
         #[pgrx::pg_guard]
         unsafe extern "C-unwind" fn executor_end_hook(query: *mut pg_sys::QueryDesc) {
-            // Invariants guaranteed by PostgreSQL core:
-            // 1. `query`: standard_ExecutorEnd() asserts `Assert(queryDesc != NULL)`.
-            // 2. `qd.plannedstmt`: CreateQueryDesc() unconditionally dereferences `plannedstmt->commandType`.
-            //    Remains valid on QueryDesc until FreeQueryDesc().
-            // 3. `qd.sourceText`: PortalDefineQuery() asserts `AssertArg(sourceText != NULL)`.
-            //
-            // If these assertions fail, investigate third-party extensions or custom backend code
-            // that may have allocated a raw QueryDesc without CreateQueryDesc() or PortalDefineQuery().
-            let parallel_mode = {
-                let qd = unsafe { query.as_ref() }
-                    .expect("ExecutorEnd_hook: expected QueryDesc not null");
-                let pstmt = unsafe { qd.plannedstmt.as_ref() }
-                    .expect("ExecutorEnd_hook: expected plannedstmt not null");
-                assert!(
-                    !qd.sourceText.is_null(),
-                    "ExecutorEnd_hook: expected sourceText not null"
-                );
-                pstmt.parallelModeNeeded
-            };
+            let parallel_mode = unsafe { assert_query_desc("ExecutorEnd_hook", query) };
 
             let details = unsafe { query_desc_offsets(query) };
             log_event("ExecutorEnd_hook", "start", &details);
@@ -227,6 +209,7 @@ pub extern "C-unwind" fn _PG_init() {
 
         #[pgrx::pg_guard]
         unsafe extern "C-unwind" fn executor_finish_hook(query: *mut pg_sys::QueryDesc) {
+            unsafe { assert_query_desc("ExecutorFinish_hook", query) };
             let details = unsafe { query_desc_offsets(query) };
             log_event("ExecutorFinish_hook", "start", &details);
             if let Some(next) = unsafe { HOOK_EXECUTOR_FINISH } {
@@ -234,7 +217,7 @@ pub extern "C-unwind" fn _PG_init() {
             } else {
                 unsafe { pg_sys::standard_ExecutorFinish(query) };
             }
-            log_event("ExecutorFinish_hook", "end", "");
+            log_event("ExecutorFinish_hook", "end", &format!("qd={query:p}"));
         }
     }
 
@@ -252,6 +235,7 @@ pub extern "C-unwind" fn _PG_init() {
                     count: u64,
                     once: bool,
                 ) {
+                    unsafe { assert_query_desc("ExecutorRun_hook", query) };
                     let details = unsafe { query_desc_offsets(query) };
                     log_event("ExecutorRun_hook", "start", &details);
                     if let Some(next) = unsafe { HOOK_EXECUTOR_RUN } {
@@ -259,7 +243,7 @@ pub extern "C-unwind" fn _PG_init() {
                     } else {
                         unsafe { pg_sys::standard_ExecutorRun(query, dir, count, once) };
                     }
-                    log_event("ExecutorRun_hook", "end", "");
+                    log_event("ExecutorRun_hook", "end", &format!("qd={query:p}"));
                 }
             }
             any(feature = "pg18", feature = "pg19") => {
@@ -269,6 +253,7 @@ pub extern "C-unwind" fn _PG_init() {
                     dir: pg_sys::ScanDirection::Type,
                     count: u64,
                 ) {
+                    unsafe { assert_query_desc("ExecutorRun_hook", query) };
                     let details = unsafe { query_desc_offsets(query) };
                     log_event("ExecutorRun_hook", "start", &details);
                     if let Some(next) = unsafe { HOOK_EXECUTOR_RUN } {
@@ -276,7 +261,7 @@ pub extern "C-unwind" fn _PG_init() {
                     } else {
                         unsafe { pg_sys::standard_ExecutorRun(query, dir, count) };
                     }
-                    log_event("ExecutorRun_hook", "end", "");
+                    log_event("ExecutorRun_hook", "end", &format!("qd={query:p}"));
                 }
             }
         }
@@ -292,25 +277,7 @@ pub extern "C-unwind" fn _PG_init() {
             query: *mut pg_sys::QueryDesc,
             eflags: i32,
         ) {
-            // Invariants guaranteed by PostgreSQL core:
-            // 1. `query`: ExecutorStart() dereferences `queryDesc->plannedstmt->queryId` for `pgstat_report_query_id`.
-            //    standard_ExecutorStart() also asserts `Assert(queryDesc != NULL)`.
-            // 2. `qd.plannedstmt`: CreateQueryDesc() unconditionally dereferences `plannedstmt->commandType`.
-            // 3. `qd.sourceText`: PortalDefineQuery() asserts `AssertArg(sourceText != NULL)`.
-            //
-            // If these assertions fail, investigate third-party extensions or custom backend code
-            // that may have allocated a raw QueryDesc without CreateQueryDesc() or PortalDefineQuery().
-            let parallel_mode = {
-                let qd = unsafe { query.as_ref() }
-                    .expect("ExecutorStart_hook: expected QueryDesc not null");
-                let pstmt = unsafe { qd.plannedstmt.as_ref() }
-                    .expect("ExecutorStart_hook: expected plannedstmt not null");
-                assert!(
-                    !qd.sourceText.is_null(),
-                    "ExecutorStart_hook: expected sourceText not null"
-                );
-                pstmt.parallelModeNeeded
-            };
+            let parallel_mode = unsafe { assert_query_desc("ExecutorStart_hook", query) };
 
             if unsafe { pg_sys::ParallelWorkerNumber } < 0
                 && parallel_mode
@@ -706,24 +673,41 @@ unsafe fn on_process_utility_start(ps: *mut pg_sys::PlannedStmt) {
     }
 }
 
+// Invariants guaranteed by PostgreSQL core across ExecutorStart, ExecutorRun, ExecutorFinish,
+// and ExecutorEnd:
+// 1. `query`: ExecutorStart() dereferences `queryDesc->plannedstmt->queryId` for
+//    `pgstat_report_query_id`, and all `standard_Executor*` functions assert `Assert(queryDesc != NULL)`.
+// 2. `qd.plannedstmt`: CreateQueryDesc() unconditionally dereferences `plannedstmt->commandType`
+//    and remains valid on QueryDesc until FreeQueryDesc().
+// 3. `qd.sourceText`: PortalDefineQuery() asserts `AssertArg(sourceText != NULL)`.
+//
+// If these assertions fail, investigate third-party extensions or custom backend code that may
+// have allocated a raw QueryDesc without CreateQueryDesc() or PortalDefineQuery().
+unsafe fn assert_query_desc(hook: &str, query: *mut pg_sys::QueryDesc) -> bool {
+    let qd =
+        unsafe { query.as_ref() }.unwrap_or_else(|| panic!("{hook}: expected QueryDesc not null"));
+    let pstmt = unsafe { qd.plannedstmt.as_ref() }
+        .unwrap_or_else(|| panic!("{hook}: expected plannedstmt not null"));
+    assert!(
+        !qd.sourceText.is_null(),
+        "{hook}: expected sourceText not null"
+    );
+    pstmt.parallelModeNeeded
+}
+
 unsafe fn query_desc_offsets(query: *mut pg_sys::QueryDesc) -> String {
-    let qd = unsafe { query.as_ref() };
-    let pstmt = qd.and_then(|q| unsafe { q.plannedstmt.as_ref() });
-    let mut parts = vec![format!("qd={query:p}")];
-    if let Some(p) = pstmt {
-        parts.push(format!("parallel_mode={}", p.parallelModeNeeded));
-    }
+    let qd = unsafe { &*query };
+    let pstmt = unsafe { &*qd.plannedstmt };
+    let mut parts = vec![
+        format!("qd={query:p}"),
+        format!("parallel_mode={}", pstmt.parallelModeNeeded),
+    ];
     if let Some(param) = guc_string(&GUC_GUC_PARAM) {
         parts.push(format!("guc_param={param:?}"));
     }
-    let offsets = format_offsets(
-        pstmt.map(|p| (p.stmt_location, p.stmt_len)),
-        qd.and_then(|q| {
-            (!q.sourceText.is_null())
-                .then(|| unsafe { ffi::CStr::from_ptr(q.sourceText).to_str().ok() })
-        })
-        .flatten(),
-    );
+    let offsets = format_offsets(Some((pstmt.stmt_location, pstmt.stmt_len)), unsafe {
+        ffi::CStr::from_ptr(qd.sourceText).to_str().ok()
+    });
     if !offsets.is_empty() {
         parts.push(offsets);
     }

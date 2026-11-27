@@ -384,6 +384,16 @@ mod tests {
             subxid: u32,
             qd: &'static str,
         },
+        ExecutorRun {
+            phase: &'static str,
+            subxid: u32,
+            qd: &'static str,
+        },
+        ExecutorFinish {
+            phase: &'static str,
+            subxid: u32,
+            qd: &'static str,
+        },
         ExecutorEnd {
             subxid: u32,
             qd: &'static str,
@@ -437,6 +447,20 @@ mod tests {
                         subxid,
                         qd: parse_qd(row.details)?,
                     }),
+                    ("ExecutorRun_hook", "start" | "end") => {
+                        Some(SubxactLifecycleEvent::ExecutorRun {
+                            phase: row.phase,
+                            subxid,
+                            qd: parse_qd(row.details)?,
+                        })
+                    }
+                    ("ExecutorFinish_hook", "start" | "end") => {
+                        Some(SubxactLifecycleEvent::ExecutorFinish {
+                            phase: row.phase,
+                            subxid,
+                            qd: parse_qd(row.details)?,
+                        })
+                    }
                     ("ExecutorEnd_hook", "start") => Some(SubxactLifecycleEvent::ExecutorEnd {
                         subxid,
                         qd: parse_qd(row.details)?,
@@ -515,6 +539,11 @@ mod tests {
                     subxid: 1,
                     qd: qd_outer,
                 }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_outer,
+                }),
                 eq(&SubxactLifecycleEvent::Subxact {
                     phase: "START_SUB",
                     tx_subxid: 2,
@@ -522,6 +551,11 @@ mod tests {
                     parent_sub_id: 1,
                 }),
                 eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 2,
+                    qd: qd_fail,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
                     subxid: 2,
                     qd: qd_fail,
                 }),
@@ -535,9 +569,44 @@ mod tests {
                     subxid: 1,
                     qd: qd_recovery,
                 }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_recovery,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd_recovery,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_recovery,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd_recovery,
+                }),
                 eq(&SubxactLifecycleEvent::ExecutorEnd {
                     subxid: 1,
                     qd: qd_recovery,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd_outer,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_outer,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd_outer,
                 }),
                 eq(&SubxactLifecycleEvent::ExecutorEnd {
                     subxid: 1,
@@ -591,6 +660,26 @@ mod tests {
                     subxid: 1,
                 }),
                 eq(&SubxactLifecycleEvent::ExecutorStart { subxid: 1, qd: qd1 }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd1,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd1,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd1,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd1,
+                }),
                 eq(&SubxactLifecycleEvent::ExecutorEnd { subxid: 1, qd: qd1 }),
                 eq(&SubxactLifecycleEvent::Subxact {
                     phase: "START_SUB",
@@ -602,6 +691,11 @@ mod tests {
                     subxid: 2,
                     qd: qd_fail,
                 }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
+                    subxid: 2,
+                    qd: qd_fail,
+                }),
                 eq(&SubxactLifecycleEvent::Subxact {
                     phase: "ABORT_SUB",
                     tx_subxid: 2,
@@ -609,8 +703,48 @@ mod tests {
                     parent_sub_id: 1,
                 }),
                 eq(&SubxactLifecycleEvent::ExecutorStart { subxid: 1, qd: qd2 }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd2,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd2,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd2,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd2,
+                }),
                 eq(&SubxactLifecycleEvent::ExecutorEnd { subxid: 1, qd: qd2 }),
                 eq(&SubxactLifecycleEvent::ExecutorStart { subxid: 1, qd: qd3 }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd3,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd3,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd3,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd3,
+                }),
                 eq(&SubxactLifecycleEvent::ExecutorEnd { subxid: 1, qd: qd3 }),
                 eq(&SubxactLifecycleEvent::ProcessUtility {
                     phase: "end",
@@ -679,6 +813,11 @@ mod tests {
                     subxid: 1,
                     qd: qd_outer,
                 }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_outer,
+                }),
                 eq(&SubxactLifecycleEvent::Subxact {
                     phase: "START_SUB",
                     tx_subxid: 2,
@@ -686,6 +825,26 @@ mod tests {
                     parent_sub_id: 1,
                 }),
                 eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 2,
+                    qd: qd_pre,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
+                    subxid: 2,
+                    qd: qd_pre,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "end",
+                    subxid: 2,
+                    qd: qd_pre,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "start",
+                    subxid: 2,
+                    qd: qd_pre,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "end",
                     subxid: 2,
                     qd: qd_pre,
                 }),
@@ -703,7 +862,17 @@ mod tests {
                     subxid: 3,
                     qd: qd_mid,
                 }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
+                    subxid: 3,
+                    qd: qd_mid,
+                }),
                 eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 3,
+                    qd: qd_leaf,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
                     subxid: 3,
                     qd: qd_leaf,
                 }),
@@ -714,6 +883,26 @@ mod tests {
                     parent_sub_id: 2,
                 }),
                 eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 2,
+                    qd: qd_handler,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
+                    subxid: 2,
+                    qd: qd_handler,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "end",
+                    subxid: 2,
+                    qd: qd_handler,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "start",
+                    subxid: 2,
+                    qd: qd_handler,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "end",
                     subxid: 2,
                     qd: qd_handler,
                 }),
@@ -732,6 +921,21 @@ mod tests {
                     tx_subxid: 2,
                     sub_id: 2,
                     parent_sub_id: 1,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd_outer,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_outer,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd_outer,
                 }),
                 eq(&SubxactLifecycleEvent::ExecutorEnd {
                     subxid: 1,
@@ -813,6 +1017,11 @@ mod tests {
                     subxid: 2,
                     qd: qd_outer,
                 }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
+                    subxid: 2,
+                    qd: qd_outer,
+                }),
                 eq(&SubxactLifecycleEvent::Subxact {
                     phase: "START_SUB",
                     tx_subxid: 3,
@@ -820,6 +1029,11 @@ mod tests {
                     parent_sub_id: 2,
                 }),
                 eq(&SubxactLifecycleEvent::ExecutorStart {
+                    subxid: 3,
+                    qd: qd_fail,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
                     subxid: 3,
                     qd: qd_fail,
                 }),
@@ -833,9 +1047,44 @@ mod tests {
                     subxid: 2,
                     qd: qd_recovery,
                 }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "start",
+                    subxid: 2,
+                    qd: qd_recovery,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "end",
+                    subxid: 2,
+                    qd: qd_recovery,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "start",
+                    subxid: 2,
+                    qd: qd_recovery,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "end",
+                    subxid: 2,
+                    qd: qd_recovery,
+                }),
                 eq(&SubxactLifecycleEvent::ExecutorEnd {
                     subxid: 2,
                     qd: qd_recovery,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorRun {
+                    phase: "end",
+                    subxid: 2,
+                    qd: qd_outer,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "start",
+                    subxid: 2,
+                    qd: qd_outer,
+                }),
+                eq(&SubxactLifecycleEvent::ExecutorFinish {
+                    phase: "end",
+                    subxid: 2,
+                    qd: qd_outer,
                 }),
                 eq(&SubxactLifecycleEvent::ExecutorEnd {
                     subxid: 2,

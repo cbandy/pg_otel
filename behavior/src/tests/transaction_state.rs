@@ -46,6 +46,8 @@ mod tests {
                     row.hook,
                     "emit_log_hook"
                         | "ExecutorStart_hook"
+                        | "ExecutorRun_hook"
+                        | "ExecutorFinish_hook"
                         | "ExecutorEnd_hook"
                         | "ProcessUtility_hook"
                         | "subxact_callback"
@@ -76,6 +78,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("ExecutorStart_hook", "start", "state")),
                 eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
                 eq(&("ExecutorEnd_hook", "start", "state")),
                 eq(&("ExecutorEnd_hook", "end", "state")),
                 eq(&("xact_callback", "PRE_COMMIT", "state")),
@@ -105,6 +111,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // COMMIT runs xact_callback while TBLOCK_END keeps IsTransactionBlock() true.
@@ -138,6 +148,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // ROLLBACK sets TBLOCK_ABORT_PENDING; xact_callback(ABORT) still sees block=true.
@@ -165,10 +179,18 @@ mod tests {
                 // Both statements run under TBLOCK_IMPLICIT_INPROGRESS.
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // EndImplicitTransactionBlock() transitions TBLOCK_IMPLICIT_INPROGRESS -> TBLOCK_STARTED
@@ -196,6 +218,10 @@ mod tests {
                 eq(&("ProcessUtility_hook", "end", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // Explicit COMMIT uses EndTransactionBlock() -> TBLOCK_END (block=true).
@@ -216,6 +242,10 @@ mod tests {
                 // SELECT 1 runs inside implicit transaction block.
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // Mid-batch COMMIT warns and commits via EndTransactionBlock() (TBLOCK_END).
@@ -227,6 +257,10 @@ mod tests {
                 // Trailing SELECT 2 re-enters TBLOCK_IMPLICIT_INPROGRESS and ends via EndImplicitTransactionBlock().
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 eq(&("xact_callback", "PRE_COMMIT", "state")),
@@ -334,6 +368,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 eq(&("emit_log_hook", "entry", "state block")), // ERROR: division by zero
@@ -414,6 +452,10 @@ mod tests {
             ("emit_log_hook", "entry", "state block"),
             ("ExecutorStart_hook", "start", "state block"),
             ("ExecutorStart_hook", "end", "state block"),
+            ("ExecutorRun_hook", "start", "state block"),
+            ("ExecutorRun_hook", "end", "state block"),
+            ("ExecutorFinish_hook", "start", "state block"),
+            ("ExecutorFinish_hook", "end", "state block"),
             ("ExecutorEnd_hook", "start", "state block"),
             ("ExecutorEnd_hook", "end", "state block"),
             // COMMIT triggers deferred FK check before CommitTransaction() raises 23503 while
@@ -437,6 +479,10 @@ mod tests {
                 expected.extend([
                     ("ExecutorStart_hook", "start", "state block"),
                     ("ExecutorStart_hook", "end", "state block"),
+                    ("ExecutorRun_hook", "start", "state block"),
+                    ("ExecutorRun_hook", "end", "state block"),
+                    ("ExecutorFinish_hook", "start", "state block"),
+                    ("ExecutorFinish_hook", "end", "state block"),
                     ("ExecutorEnd_hook", "start", "state block"),
                     ("ExecutorEnd_hook", "end", "state block"),
                 ]);
@@ -461,6 +507,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("ExecutorStart_hook", "start", "state")),
                 eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
                 eq(&("ExecutorEnd_hook", "start", "state")),
                 eq(&("ExecutorEnd_hook", "end", "state")),
                 eq(&("xact_callback", "PRE_COMMIT", "state")),
@@ -709,6 +759,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // COMMIT -> ProcessUtility exits, then deferred trigger executes, then commit callbacks.
@@ -717,6 +771,10 @@ mod tests {
                 eq(&("ProcessUtility_hook", "end", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 eq(&("xact_callback", "PRE_COMMIT", "state block")),
@@ -743,6 +801,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // COMMIT -> trigger fails during planning of 1 / NEW.id (no ExecutorStart for it)
@@ -762,6 +824,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("ExecutorStart_hook", "start", "state")),
                 eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
                 eq(&("ExecutorEnd_hook", "start", "state")),
                 eq(&("ExecutorEnd_hook", "end", "state")),
                 eq(&("xact_callback", "PRE_COMMIT", "state")),
@@ -976,6 +1042,10 @@ mod tests {
                 // PERFORM 1
                 eq(&("ExecutorStart_hook", "start", "state")),
                 eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
                 eq(&("ExecutorEnd_hook", "start", "state")),
                 eq(&("ExecutorEnd_hook", "end", "state")),
                 // COMMIT
@@ -984,6 +1054,10 @@ mod tests {
                 // PERFORM 2
                 eq(&("ExecutorStart_hook", "start", "state")),
                 eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
                 eq(&("ExecutorEnd_hook", "start", "state")),
                 eq(&("ExecutorEnd_hook", "end", "state")),
                 // ROLLBACK
@@ -991,6 +1065,10 @@ mod tests {
                 // PERFORM 3
                 eq(&("ExecutorStart_hook", "start", "state")),
                 eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
                 eq(&("ExecutorEnd_hook", "start", "state")),
                 eq(&("ExecutorEnd_hook", "end", "state")),
                 // COMMIT AND CHAIN
@@ -999,6 +1077,10 @@ mod tests {
                 // PERFORM 4
                 eq(&("ExecutorStart_hook", "start", "state")),
                 eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
                 eq(&("ExecutorEnd_hook", "start", "state")),
                 eq(&("ExecutorEnd_hook", "end", "state")),
                 // ROLLBACK AND CHAIN
@@ -1006,6 +1088,10 @@ mod tests {
                 // PERFORM 5
                 eq(&("ExecutorStart_hook", "start", "state")),
                 eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
                 eq(&("ExecutorEnd_hook", "start", "state")),
                 eq(&("ExecutorEnd_hook", "end", "state")),
                 // Outer CALL completes and commits
@@ -1036,6 +1122,10 @@ mod tests {
                 // PERFORM 1
                 eq(&("ExecutorStart_hook", "start", "state")),
                 eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
                 eq(&("ExecutorEnd_hook", "start", "state")),
                 eq(&("ExecutorEnd_hook", "end", "state")),
                 // COMMIT
@@ -1044,6 +1134,10 @@ mod tests {
                 // PERFORM 2
                 eq(&("ExecutorStart_hook", "start", "state")),
                 eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
                 eq(&("ExecutorEnd_hook", "start", "state")),
                 eq(&("ExecutorEnd_hook", "end", "state")),
                 // ROLLBACK
@@ -1051,6 +1145,10 @@ mod tests {
                 // PERFORM 3
                 eq(&("ExecutorStart_hook", "start", "state")),
                 eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
                 eq(&("ExecutorEnd_hook", "start", "state")),
                 eq(&("ExecutorEnd_hook", "end", "state")),
                 // Outer DO completes and commits
@@ -1109,6 +1207,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // COMMIT AND CHAIN
@@ -1121,6 +1223,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // ROLLBACK AND CHAIN
@@ -1132,6 +1238,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // COMMIT
@@ -1174,6 +1284,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // Second SELECT 1 / 0 (constant-folded in planner before ExecutorStart)
@@ -1188,6 +1302,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // Final COMMIT
@@ -1241,6 +1359,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // PREPARE TRANSACTION
@@ -1253,6 +1375,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("ExecutorStart_hook", "start", "state")),
                 eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
                 eq(&("ExecutorEnd_hook", "start", "state")),
                 eq(&("ExecutorEnd_hook", "end", "state")),
                 eq(&("xact_callback", "PRE_COMMIT", "state")),
@@ -1283,6 +1409,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // PREPARE TRANSACTION
@@ -1334,6 +1464,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("ExecutorStart_hook", "start", "state")),
                 eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
                 eq(&("ExecutorEnd_hook", "start", "state")),
                 eq(&("ExecutorEnd_hook", "end", "state")),
                 eq(&("xact_callback", "PRE_COMMIT", "state")),
@@ -1390,6 +1524,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", "state block")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
                 eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
                 eq(&("ExecutorEnd_hook", "start", "state block")),
                 eq(&("ExecutorEnd_hook", "end", "state block")),
                 // COMMIT

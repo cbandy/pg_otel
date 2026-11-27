@@ -210,36 +210,48 @@ mod tests {
 
         client.simple_query("SELECT fn_qd_nested()")?;
 
-        let qd_events: Vec<(&'static str, &'static str)> = super::read_trace_rows(filename)
-            .into_iter()
-            .filter_map(|row| {
-                if row.phase == "start"
-                    && matches!(row.hook, "ExecutorStart_hook" | "ExecutorEnd_hook")
-                {
-                    let qd = row
-                        .details
-                        .strip_prefix("qd=")?
-                        .split_once(' ')
-                        .map_or_else(|| row.details.strip_prefix("qd=").unwrap(), |(p, _)| p);
-                    Some((row.hook, qd))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let qd_events: Vec<(&'static str, &'static str, &'static str)> =
+            super::read_trace_rows(filename)
+                .into_iter()
+                .filter_map(|row| {
+                    let include = matches!(
+                        (row.hook, row.phase),
+                        ("ExecutorStart_hook" | "ExecutorEnd_hook", "start")
+                            | ("ExecutorRun_hook" | "ExecutorFinish_hook", "start" | "end")
+                    );
+                    if include {
+                        let qd = row
+                            .details
+                            .strip_prefix("qd=")?
+                            .split_once(' ')
+                            .map_or_else(|| row.details.strip_prefix("qd=").unwrap(), |(p, _)| p);
+                        Some((row.hook, row.phase, qd))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
 
-        assert_that!(qd_events, len(eq(4)));
-        let outer = qd_events[0].1;
-        let inner = qd_events[1].1;
+        assert_that!(qd_events, len(eq(12)));
+        let outer = qd_events[0].2;
+        let inner = qd_events[2].2;
         assert_that!(outer, not(eq(inner)));
 
         verify_that!(
             qd_events,
             elements_are![
-                eq(&("ExecutorStart_hook", outer)),
-                eq(&("ExecutorStart_hook", inner)),
-                eq(&("ExecutorEnd_hook", inner)),
-                eq(&("ExecutorEnd_hook", outer)),
+                eq(&("ExecutorStart_hook", "start", outer)),
+                eq(&("ExecutorRun_hook", "start", outer)),
+                eq(&("ExecutorStart_hook", "start", inner)),
+                eq(&("ExecutorRun_hook", "start", inner)),
+                eq(&("ExecutorRun_hook", "end", inner)),
+                eq(&("ExecutorFinish_hook", "start", inner)),
+                eq(&("ExecutorFinish_hook", "end", inner)),
+                eq(&("ExecutorEnd_hook", "start", inner)),
+                eq(&("ExecutorRun_hook", "end", outer)),
+                eq(&("ExecutorFinish_hook", "start", outer)),
+                eq(&("ExecutorFinish_hook", "end", outer)),
+                eq(&("ExecutorEnd_hook", "start", outer)),
             ]
         )
     }
@@ -254,6 +266,8 @@ mod tests {
                     row.hook,
                     "emit_log_hook"
                         | "ExecutorStart_hook"
+                        | "ExecutorRun_hook"
+                        | "ExecutorFinish_hook"
                         | "ExecutorEnd_hook"
                         | "ProcessUtility_hook"
                         | "subxact_callback"
@@ -308,12 +322,20 @@ mod tests {
                 eq(&("emit_log_hook", "entry", 0)),
                 eq(&("ExecutorStart_hook", "start", 0)),
                 eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorRun_hook", "start", 0)),
                 // Inner PERFORM 1 inside fn_td_helper
                 eq(&("ExecutorStart_hook", "start", 0)),
                 eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorRun_hook", "start", 0)),
+                eq(&("ExecutorRun_hook", "end", 0)),
+                eq(&("ExecutorFinish_hook", "start", 0)),
+                eq(&("ExecutorFinish_hook", "end", 0)),
                 eq(&("ExecutorEnd_hook", "start", 0)),
                 eq(&("ExecutorEnd_hook", "end", 0)),
                 // Outer SELECT finishes
+                eq(&("ExecutorRun_hook", "end", 0)),
+                eq(&("ExecutorFinish_hook", "start", 0)),
+                eq(&("ExecutorFinish_hook", "end", 0)),
                 eq(&("ExecutorEnd_hook", "start", 0)),
                 eq(&("ExecutorEnd_hook", "end", 0)),
                 eq(&("xact_callback", "PRE_COMMIT", 0)),
@@ -338,30 +360,50 @@ mod tests {
                 eq(&("emit_log_hook", "entry", 0)),
                 eq(&("ExecutorStart_hook", "start", 0)),
                 eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorRun_hook", "start", 0)),
                 // Inside tr_td_a (depth = 1): SET LOCAL work_mem
                 eq(&("ProcessUtility_hook", "start", 1)),
                 eq(&("ProcessUtility_hook", "end", 1)),
                 // Inside tr_td_a (depth = 1): PERFORM fn_td_helper() and its inner PERFORM 1
                 eq(&("ExecutorStart_hook", "start", 1)),
                 eq(&("ExecutorStart_hook", "end", 1)),
+                eq(&("ExecutorRun_hook", "start", 1)),
                 eq(&("ExecutorStart_hook", "start", 1)),
                 eq(&("ExecutorStart_hook", "end", 1)),
+                eq(&("ExecutorRun_hook", "start", 1)),
+                eq(&("ExecutorRun_hook", "end", 1)),
+                eq(&("ExecutorFinish_hook", "start", 1)),
+                eq(&("ExecutorFinish_hook", "end", 1)),
                 eq(&("ExecutorEnd_hook", "start", 1)),
                 eq(&("ExecutorEnd_hook", "end", 1)),
+                eq(&("ExecutorRun_hook", "end", 1)),
+                eq(&("ExecutorFinish_hook", "start", 1)),
+                eq(&("ExecutorFinish_hook", "end", 1)),
                 eq(&("ExecutorEnd_hook", "start", 1)),
                 eq(&("ExecutorEnd_hook", "end", 1)),
                 // Inside tr_td_a (depth = 1): INSERT INTO t_td_b starts at depth 1
                 eq(&("ExecutorStart_hook", "start", 1)),
                 eq(&("ExecutorStart_hook", "end", 1)),
+                eq(&("ExecutorRun_hook", "start", 1)),
                 // Inside cascading tr_td_b (depth = 2): INSERT INTO t_td_c
                 eq(&("ExecutorStart_hook", "start", 2)),
                 eq(&("ExecutorStart_hook", "end", 2)),
+                eq(&("ExecutorRun_hook", "start", 2)),
+                eq(&("ExecutorRun_hook", "end", 2)),
+                eq(&("ExecutorFinish_hook", "start", 2)),
+                eq(&("ExecutorFinish_hook", "end", 2)),
                 eq(&("ExecutorEnd_hook", "start", 2)),
                 eq(&("ExecutorEnd_hook", "end", 2)),
                 // Back in tr_td_a (depth = 1): INSERT INTO t_td_b ends
+                eq(&("ExecutorRun_hook", "end", 1)),
+                eq(&("ExecutorFinish_hook", "start", 1)),
+                eq(&("ExecutorFinish_hook", "end", 1)),
                 eq(&("ExecutorEnd_hook", "start", 1)),
                 eq(&("ExecutorEnd_hook", "end", 1)),
                 // Outer INSERT INTO t_td_a ends (depth = 0)
+                eq(&("ExecutorRun_hook", "end", 0)),
+                eq(&("ExecutorFinish_hook", "start", 0)),
+                eq(&("ExecutorFinish_hook", "end", 0)),
                 eq(&("ExecutorEnd_hook", "start", 0)),
                 eq(&("ExecutorEnd_hook", "end", 0)),
                 eq(&("xact_callback", "PRE_COMMIT", 0)),
@@ -404,6 +446,7 @@ mod tests {
                 eq(&("emit_log_hook", "entry", 0)), // LOG: statement
                 eq(&("ExecutorStart_hook", "start", 0)),
                 eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorRun_hook", "start", 0)),
                 eq(&("emit_log_hook", "entry", 1)), // WARNING inside trigger
                 eq(&("emit_log_hook", "entry", 0)), // ERROR logged after PG_FINALLY unwind
                 eq(&("xact_callback", "ABORT", 0)),
@@ -411,6 +454,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", 0)),
                 eq(&("ExecutorStart_hook", "start", 0)),
                 eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorRun_hook", "start", 0)),
+                eq(&("ExecutorRun_hook", "end", 0)),
+                eq(&("ExecutorFinish_hook", "start", 0)),
+                eq(&("ExecutorFinish_hook", "end", 0)),
                 eq(&("ExecutorEnd_hook", "start", 0)),
                 eq(&("ExecutorEnd_hook", "end", 0)),
                 eq(&("xact_callback", "PRE_COMMIT", 0)),
@@ -442,11 +489,16 @@ mod tests {
                 eq(&("subxact_callback", "START_SUB", 0)),
                 eq(&("ExecutorStart_hook", "start", 0)),
                 eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorRun_hook", "start", 0)),
                 eq(&("emit_log_hook", "entry", 1)), // WARNING inside trigger
                 eq(&("subxact_callback", "ABORT_SUB", 0)),
                 // EXCEPTION handler PERFORM 1 runs at depth 0
                 eq(&("ExecutorStart_hook", "start", 0)),
                 eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorRun_hook", "start", 0)),
+                eq(&("ExecutorRun_hook", "end", 0)),
+                eq(&("ExecutorFinish_hook", "start", 0)),
+                eq(&("ExecutorFinish_hook", "end", 0)),
                 eq(&("ExecutorEnd_hook", "start", 0)),
                 eq(&("ExecutorEnd_hook", "end", 0)),
                 eq(&("ProcessUtility_hook", "end", 0)),
@@ -491,6 +543,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", 0)),
                 eq(&("ExecutorStart_hook", "start", 0)),
                 eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorRun_hook", "start", 0)),
+                eq(&("ExecutorRun_hook", "end", 0)),
+                eq(&("ExecutorFinish_hook", "start", 0)),
+                eq(&("ExecutorFinish_hook", "end", 0)),
                 eq(&("ExecutorEnd_hook", "start", 0)),
                 eq(&("ExecutorEnd_hook", "end", 0)),
                 // COMMIT utility finishes at depth 0, then deferred constraint trigger fires at depth 1
@@ -499,6 +555,10 @@ mod tests {
                 eq(&("ProcessUtility_hook", "end", 0)),
                 eq(&("ExecutorStart_hook", "start", 1)),
                 eq(&("ExecutorStart_hook", "end", 1)),
+                eq(&("ExecutorRun_hook", "start", 1)),
+                eq(&("ExecutorRun_hook", "end", 1)),
+                eq(&("ExecutorFinish_hook", "start", 1)),
+                eq(&("ExecutorFinish_hook", "end", 1)),
                 eq(&("ExecutorEnd_hook", "start", 1)),
                 eq(&("ExecutorEnd_hook", "end", 1)),
                 eq(&("xact_callback", "PRE_COMMIT", 0)),
@@ -528,11 +588,93 @@ mod tests {
                 // Inner PERFORM 1 inside event trigger still sees depth = 0
                 eq(&("ExecutorStart_hook", "start", 0)),
                 eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorRun_hook", "start", 0)),
+                eq(&("ExecutorRun_hook", "end", 0)),
+                eq(&("ExecutorFinish_hook", "start", 0)),
+                eq(&("ExecutorFinish_hook", "end", 0)),
                 eq(&("ExecutorEnd_hook", "start", 0)),
                 eq(&("ExecutorEnd_hook", "end", 0)),
                 eq(&("ProcessUtility_hook", "end", 0)),
                 eq(&("xact_callback", "PRE_COMMIT", 0)),
                 eq(&("xact_callback", "COMMIT", 0)),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn after_trigger_runs_inside_executor_finish_hook() -> Result<()> {
+        let filename = "after_trigger_runs_inside_executor_finish_hook";
+        let mut client = super::setup_test(filename);
+
+        client.simple_query(
+            "CREATE TEMP TABLE t_aft_src (id int);
+             CREATE TEMP TABLE t_aft_log (id int);
+             CREATE OR REPLACE FUNCTION fn_aft_trig() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF NEW.id = 0 THEN
+                     RAISE EXCEPTION 'after boom';
+                 END IF;
+                 INSERT INTO t_aft_log VALUES (NEW.id);
+                 RETURN NULL;
+             END;
+             $$;
+             CREATE TRIGGER tr_aft AFTER INSERT ON t_aft_src
+                 FOR EACH ROW EXECUTE FUNCTION fn_aft_trig();",
+        )?;
+
+        // Subcase A: Immediate AFTER INSERT trigger runs inside ExecutorFinish_hook at trigger depth 1.
+        super::clear_trace(filename);
+        client.simple_query("INSERT INTO t_aft_src VALUES (1)")?;
+        let ok_events = trigger_depth_events(filename);
+
+        verify_that!(
+            ok_events,
+            elements_are![
+                eq(&("emit_log_hook", "entry", 0)),
+                eq(&("ExecutorStart_hook", "start", 0)),
+                eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorRun_hook", "start", 0)),
+                eq(&("ExecutorRun_hook", "end", 0)),
+                eq(&("ExecutorFinish_hook", "start", 0)),
+                // Inner INSERT INTO t_aft_log inside immediate AFTER trigger runs at depth 1
+                eq(&("ExecutorStart_hook", "start", 1)),
+                eq(&("ExecutorStart_hook", "end", 1)),
+                eq(&("ExecutorRun_hook", "start", 1)),
+                eq(&("ExecutorRun_hook", "end", 1)),
+                eq(&("ExecutorFinish_hook", "start", 1)),
+                eq(&("ExecutorFinish_hook", "end", 1)),
+                eq(&("ExecutorEnd_hook", "start", 1)),
+                eq(&("ExecutorEnd_hook", "end", 1)),
+                // Outer ExecutorFinish finishes and ExecutorEnd runs at depth 0
+                eq(&("ExecutorFinish_hook", "end", 0)),
+                eq(&("ExecutorEnd_hook", "start", 0)),
+                eq(&("ExecutorEnd_hook", "end", 0)),
+                eq(&("xact_callback", "PRE_COMMIT", 0)),
+                eq(&("xact_callback", "COMMIT", 0)),
+            ]
+        )?;
+
+        // Subcase B: Error inside immediate AFTER INSERT trigger unwinds from ExecutorFinish_hook to ABORT.
+        super::clear_trace(filename);
+        assert_that!(
+            client.simple_query("INSERT INTO t_aft_src VALUES (0)"),
+            err(anything())
+        );
+        client.check_connection()?;
+        let err_events = trigger_depth_events(filename);
+        client.simple_query("DROP FUNCTION fn_aft_trig() CASCADE")?;
+
+        verify_that!(
+            err_events,
+            elements_are![
+                eq(&("emit_log_hook", "entry", 0)),
+                eq(&("ExecutorStart_hook", "start", 0)),
+                eq(&("ExecutorStart_hook", "end", 0)),
+                eq(&("ExecutorRun_hook", "start", 0)),
+                eq(&("ExecutorRun_hook", "end", 0)),
+                eq(&("ExecutorFinish_hook", "start", 0)),
+                eq(&("emit_log_hook", "entry", 0)), // ERROR logged after PG_FINALLY unwind
+                eq(&("xact_callback", "ABORT", 0)),
             ]
         )
     }
