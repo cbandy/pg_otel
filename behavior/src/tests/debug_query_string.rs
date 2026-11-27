@@ -15,6 +15,8 @@ mod tests {
                     row.hook,
                     "emit_log_hook"
                         | "ExecutorStart_hook"
+                        | "ExecutorRun_hook"
+                        | "ExecutorFinish_hook"
                         | "ExecutorEnd_hook"
                         | "ProcessUtility_hook"
                         | "subxact_callback"
@@ -42,6 +44,10 @@ mod tests {
                 eq(&("emit_log_hook", "entry", Some("\"SELECT 1\""))),
                 eq(&("ExecutorStart_hook", "start", Some("\"SELECT 1\""))),
                 eq(&("ExecutorStart_hook", "end", Some("\"SELECT 1\""))),
+                eq(&("ExecutorRun_hook", "start", Some("\"SELECT 1\""))),
+                eq(&("ExecutorRun_hook", "end", Some("\"SELECT 1\""))),
+                eq(&("ExecutorFinish_hook", "start", Some("\"SELECT 1\""))),
+                eq(&("ExecutorFinish_hook", "end", Some("\"SELECT 1\""))),
                 eq(&("ExecutorEnd_hook", "start", Some("\"SELECT 1\""))),
                 eq(&("ExecutorEnd_hook", "end", Some("\"SELECT 1\""))),
                 eq(&("xact_callback", "PRE_COMMIT", Some("\"SELECT 1\""))),
@@ -76,6 +82,26 @@ mod tests {
                 )),
                 eq(&(
                     "ExecutorStart_hook",
+                    "end",
+                    Some("\"BEGIN; SELECT 1; ROLLBACK\"")
+                )),
+                eq(&(
+                    "ExecutorRun_hook",
+                    "start",
+                    Some("\"BEGIN; SELECT 1; ROLLBACK\"")
+                )),
+                eq(&(
+                    "ExecutorRun_hook",
+                    "end",
+                    Some("\"BEGIN; SELECT 1; ROLLBACK\"")
+                )),
+                eq(&(
+                    "ExecutorFinish_hook",
+                    "start",
+                    Some("\"BEGIN; SELECT 1; ROLLBACK\"")
+                )),
+                eq(&(
+                    "ExecutorFinish_hook",
                     "end",
                     Some("\"BEGIN; SELECT 1; ROLLBACK\"")
                 )),
@@ -190,6 +216,11 @@ mod tests {
                     Some("\"SELECT 1 / value FROM t_dqs_err\"")
                 )),
                 eq(&(
+                    "ExecutorRun_hook",
+                    "start",
+                    Some("\"SELECT 1 / value FROM t_dqs_err\"")
+                )),
+                eq(&(
                     "emit_log_hook",
                     "entry",
                     Some("\"SELECT 1 / value FROM t_dqs_err\"")
@@ -220,6 +251,26 @@ mod tests {
                 )),
                 eq(&(
                     "ExecutorStart_hook",
+                    "end",
+                    Some("\"SELECT 1; SELECT 1 / 0; SELECT 2\"")
+                )),
+                eq(&(
+                    "ExecutorRun_hook",
+                    "start",
+                    Some("\"SELECT 1; SELECT 1 / 0; SELECT 2\"")
+                )),
+                eq(&(
+                    "ExecutorRun_hook",
+                    "end",
+                    Some("\"SELECT 1; SELECT 1 / 0; SELECT 2\"")
+                )),
+                eq(&(
+                    "ExecutorFinish_hook",
+                    "start",
+                    Some("\"SELECT 1; SELECT 1 / 0; SELECT 2\"")
+                )),
+                eq(&(
+                    "ExecutorFinish_hook",
                     "end",
                     Some("\"SELECT 1; SELECT 1 / 0; SELECT 2\"")
                 )),
@@ -347,8 +398,9 @@ mod tests {
         let mut client = super::setup_test(filename);
 
         // Non-transaction query: Bind runs ExecutorStart_hook with debug_query_string set,
-        // Execute logs with debug_query_string set and then clears it to NULL, and Sync runs
-        // ExecutorEnd_hook (via PreCommit_Portals) and finish_xact_command() with None.
+        // Execute logs and runs ExecutorRun_hook with debug_query_string set and then clears it
+        // to NULL, and Sync runs ExecutorFinish_hook and ExecutorEnd_hook (via PreCommit_Portals)
+        // and finish_xact_command() with None.
         super::clear_trace(filename);
         client.execute("SELECT 1", &[])?;
         verify_that!(
@@ -359,6 +411,10 @@ mod tests {
                 eq(&("ExecutorStart_hook", "start", Some("\"SELECT 1\""))),
                 eq(&("ExecutorStart_hook", "end", Some("\"SELECT 1\""))),
                 eq(&("emit_log_hook", "entry", Some("\"SELECT 1\""))),
+                eq(&("ExecutorRun_hook", "start", Some("\"SELECT 1\""))),
+                eq(&("ExecutorRun_hook", "end", Some("\"SELECT 1\""))),
+                eq(&("ExecutorFinish_hook", "start", None)),
+                eq(&("ExecutorFinish_hook", "end", None)),
                 eq(&("ExecutorEnd_hook", "start", None)),
                 eq(&("ExecutorEnd_hook", "end", None)),
                 eq(&("xact_callback", "PRE_COMMIT", None)),

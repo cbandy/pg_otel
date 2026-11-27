@@ -156,25 +156,22 @@ mod tests {
         verify_that!(super::read_trace(filename), container_eq(expected))
     }
 
-    fn executor_qd_events(filename: &str) -> Vec<(&'static str, &'static str)> {
+    fn executor_qd_events(filename: &str) -> Vec<(&'static str, &'static str, &'static str)> {
         super::read_trace_rows(filename)
             .into_iter()
             .filter_map(|row| {
-                if row.phase == "start"
-                    && matches!(
-                        row.hook,
-                        "ExecutorStart_hook"
-                            | "ExecutorRun_hook"
-                            | "ExecutorFinish_hook"
-                            | "ExecutorEnd_hook"
-                    )
-                {
+                let include = matches!(
+                    (row.hook, row.phase),
+                    ("ExecutorStart_hook" | "ExecutorEnd_hook", "start")
+                        | ("ExecutorRun_hook" | "ExecutorFinish_hook", "start" | "end")
+                );
+                if include {
                     let qd = row
                         .details
                         .strip_prefix("qd=")?
                         .split_once(' ')
                         .map_or_else(|| row.details.strip_prefix("qd=").unwrap(), |(p, _)| p);
-                    Some((row.hook, qd))
+                    Some((row.hook, row.phase, qd))
                 } else {
                     None
                 }
@@ -198,22 +195,26 @@ mod tests {
         client.execute("COMMIT", &[])?;
 
         let events = executor_qd_events(filename);
-        assert_that!(events, len(eq(8)));
-        let qd1 = events[0].1;
-        let qd2 = events[1].1;
+        assert_that!(events, len(eq(12)));
+        let qd1 = events[0].2;
+        let qd2 = events[1].2;
         assert_that!(qd1, not(eq(qd2)));
 
         verify_that!(
             events,
             elements_are![
-                eq(&("ExecutorStart_hook", qd1)),
-                eq(&("ExecutorStart_hook", qd2)),
-                eq(&("ExecutorRun_hook", qd1)),
-                eq(&("ExecutorRun_hook", qd2)),
-                eq(&("ExecutorFinish_hook", qd1)),
-                eq(&("ExecutorEnd_hook", qd1)),
-                eq(&("ExecutorFinish_hook", qd2)),
-                eq(&("ExecutorEnd_hook", qd2)),
+                eq(&("ExecutorStart_hook", "start", qd1)),
+                eq(&("ExecutorStart_hook", "start", qd2)),
+                eq(&("ExecutorRun_hook", "start", qd1)),
+                eq(&("ExecutorRun_hook", "end", qd1)),
+                eq(&("ExecutorRun_hook", "start", qd2)),
+                eq(&("ExecutorRun_hook", "end", qd2)),
+                eq(&("ExecutorFinish_hook", "start", qd1)),
+                eq(&("ExecutorFinish_hook", "end", qd1)),
+                eq(&("ExecutorEnd_hook", "start", qd1)),
+                eq(&("ExecutorFinish_hook", "start", qd2)),
+                eq(&("ExecutorFinish_hook", "end", qd2)),
+                eq(&("ExecutorEnd_hook", "start", qd2)),
             ]
         )
     }
@@ -249,6 +250,7 @@ mod tests {
         },
         Executor {
             hook: &'static str,
+            phase: &'static str,
             subxid: u32,
             qd: &'static str,
         },
@@ -294,17 +296,15 @@ mod tests {
                             subxid,
                         })
                     }
-                    (
-                        "ExecutorStart_hook"
-                        | "ExecutorRun_hook"
-                        | "ExecutorFinish_hook"
-                        | "ExecutorEnd_hook",
-                        "start",
-                    ) => Some(CursorLifecycleEvent::Executor {
-                        hook: row.hook,
-                        subxid,
-                        qd: parse_qd(row.details)?,
-                    }),
+                    ("ExecutorStart_hook" | "ExecutorEnd_hook", "start")
+                    | ("ExecutorRun_hook" | "ExecutorFinish_hook", "start" | "end") => {
+                        Some(CursorLifecycleEvent::Executor {
+                            hook: row.hook,
+                            phase: row.phase,
+                            subxid,
+                            qd: parse_qd(row.details)?,
+                        })
+                    }
                     ("subxact_callback", _) => {
                         let (sub_id, parent_sub_id) = parse_subxact_ids(row.details)?;
                         Some(CursorLifecycleEvent::Subxact {
@@ -365,6 +365,7 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorStart_hook",
+                    phase: "start",
                     subxid: 1,
                     qd: commit_qd,
                 }),
@@ -379,6 +380,13 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: commit_qd,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "end",
                     subxid: 1,
                     qd: commit_qd,
                 }),
@@ -397,11 +405,19 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorFinish_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: commit_qd,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorFinish_hook",
+                    phase: "end",
                     subxid: 1,
                     qd: commit_qd,
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorEnd_hook",
+                    phase: "start",
                     subxid: 1,
                     qd: commit_qd,
                 }),
@@ -451,6 +467,7 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorStart_hook",
+                    phase: "start",
                     subxid: 1,
                     qd: rb_qd,
                 }),
@@ -465,6 +482,13 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: rb_qd,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "end",
                     subxid: 1,
                     qd: rb_qd,
                 }),
@@ -530,6 +554,7 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorStart_hook",
+                    phase: "start",
                     subxid: 1,
                     qd,
                 }),
@@ -548,16 +573,31 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "end",
                     subxid: 1,
                     qd,
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorFinish_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorFinish_hook",
+                    phase: "end",
                     subxid: 1,
                     qd,
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorEnd_hook",
+                    phase: "start",
                     subxid: 1,
                     qd,
                 }),
@@ -649,6 +689,7 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorStart_hook",
+                    phase: "start",
                     subxid: 1,
                     qd: qd_outer,
                 }),
@@ -678,6 +719,7 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorStart_hook",
+                    phase: "start",
                     subxid: 2,
                     qd: qd_inner,
                 }),
@@ -714,6 +756,13 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 3,
+                    qd: qd_outer,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "end",
                     subxid: 3,
                     qd: qd_outer,
                 }),
@@ -728,11 +777,19 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorFinish_hook",
+                    phase: "start",
+                    subxid: 3,
+                    qd: qd_outer,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorFinish_hook",
+                    phase: "end",
                     subxid: 3,
                     qd: qd_outer,
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorEnd_hook",
+                    phase: "start",
                     subxid: 3,
                     qd: qd_outer,
                 }),
@@ -814,6 +871,7 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorStart_hook",
+                    phase: "start",
                     subxid: 1,
                     qd: qd_outer_rb,
                 }),
@@ -843,6 +901,7 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorStart_hook",
+                    phase: "start",
                     subxid: 2,
                     qd: qd_inner_rb,
                 }),
@@ -878,6 +937,13 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 3,
+                    qd: qd_outer_rb,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "end",
                     subxid: 3,
                     qd: qd_outer_rb,
                 }),
@@ -892,11 +958,19 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorFinish_hook",
+                    phase: "start",
+                    subxid: 3,
+                    qd: qd_outer_rb,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorFinish_hook",
+                    phase: "end",
                     subxid: 3,
                     qd: qd_outer_rb,
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorEnd_hook",
+                    phase: "start",
                     subxid: 3,
                     qd: qd_outer_rb,
                 }),
@@ -1009,6 +1083,7 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorStart_hook",
+                    phase: "start",
                     subxid: 3,
                     qd: qd_rel,
                 }),
@@ -1127,6 +1202,7 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorStart_hook",
+                    phase: "start",
                     subxid: 2,
                     qd: qd_ok,
                 }),
@@ -1162,6 +1238,13 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_ok,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "end",
                     subxid: 1,
                     qd: qd_ok,
                 }),
@@ -1176,11 +1259,19 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorFinish_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_ok,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorFinish_hook",
+                    phase: "end",
                     subxid: 1,
                     qd: qd_ok,
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorEnd_hook",
+                    phase: "start",
                     subxid: 1,
                     qd: qd_ok,
                 }),
@@ -1259,26 +1350,43 @@ mod tests {
                 // SELECT fn_cursor_open_ref()
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorStart_hook",
+                    phase: "start",
                     subxid: 1,
                     qd: qd_outer,
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorRun_hook",
+                    phase: "start",
                     subxid: 1,
                     qd: qd_outer,
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorStart_hook",
+                    phase: "start",
                     subxid: 1,
                     qd: qd_cursor,
                 }),
                 eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd_outer,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorFinish_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_outer,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorFinish_hook",
+                    phase: "end",
                     subxid: 1,
                     qd: qd_outer,
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorEnd_hook",
+                    phase: "start",
                     subxid: 1,
                     qd: qd_outer,
                 }),
@@ -1289,6 +1397,13 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_cursor,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "end",
                     subxid: 1,
                     qd: qd_cursor,
                 }),
@@ -1303,11 +1418,19 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorFinish_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_cursor,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorFinish_hook",
+                    phase: "end",
                     subxid: 1,
                     qd: qd_cursor,
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorEnd_hook",
+                    phase: "start",
                     subxid: 1,
                     qd: qd_cursor,
                 }),
@@ -1375,6 +1498,7 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorStart_hook",
+                    phase: "start",
                     subxid: 1,
                     qd: qd_do,
                 }),
@@ -1393,6 +1517,13 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_do,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "end",
                     subxid: 1,
                     qd: qd_do,
                 }),
@@ -1407,11 +1538,19 @@ mod tests {
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorFinish_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_do,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorFinish_hook",
+                    phase: "end",
                     subxid: 1,
                     qd: qd_do,
                 }),
                 eq(&CursorLifecycleEvent::Executor {
                     hook: "ExecutorEnd_hook",
+                    phase: "start",
                     subxid: 1,
                     qd: qd_do,
                 }),
@@ -1462,25 +1601,30 @@ mod tests {
         }
 
         let events = executor_qd_events(filename);
-        assert_that!(events, len(ge(8)));
-        let qd_portal = events[0].1;
-        let qd_other = events[2].1;
+        assert_that!(events, len(eq(14)));
+        let qd_portal = events[0].2;
+        let qd_other = events[3].2;
         assert_that!(qd_portal, not(eq(qd_other)));
         verify_that!(
             events,
             elements_are![
                 // Bind + first Execute (max_rows = 1)
-                eq(&("ExecutorStart_hook", qd_portal)),
-                eq(&("ExecutorRun_hook", qd_portal)),
+                eq(&("ExecutorStart_hook", "start", qd_portal)),
+                eq(&("ExecutorRun_hook", "start", qd_portal)),
+                eq(&("ExecutorRun_hook", "end", qd_portal)),
                 // Interleaved SELECT 99
-                eq(&("ExecutorStart_hook", qd_other)),
-                eq(&("ExecutorRun_hook", qd_other)),
-                eq(&("ExecutorFinish_hook", qd_other)),
-                eq(&("ExecutorEnd_hook", qd_other)),
+                eq(&("ExecutorStart_hook", "start", qd_other)),
+                eq(&("ExecutorRun_hook", "start", qd_other)),
+                eq(&("ExecutorRun_hook", "end", qd_other)),
+                eq(&("ExecutorFinish_hook", "start", qd_other)),
+                eq(&("ExecutorFinish_hook", "end", qd_other)),
+                eq(&("ExecutorEnd_hook", "start", qd_other)),
                 // Second Execute (max_rows = 0) drains remaining rows and closes portal
-                eq(&("ExecutorRun_hook", qd_portal)),
-                eq(&("ExecutorFinish_hook", qd_portal)),
-                eq(&("ExecutorEnd_hook", qd_portal)),
+                eq(&("ExecutorRun_hook", "start", qd_portal)),
+                eq(&("ExecutorRun_hook", "end", qd_portal)),
+                eq(&("ExecutorFinish_hook", "start", qd_portal)),
+                eq(&("ExecutorFinish_hook", "end", qd_portal)),
+                eq(&("ExecutorEnd_hook", "start", qd_portal)),
             ]
         )?;
         verify_that!(
@@ -1515,18 +1659,386 @@ mod tests {
         }
 
         let abort_events = executor_qd_events(filename);
-        assert_that!(abort_events, len(eq(2)));
-        let qd_abort = abort_events[0].1;
+        assert_that!(abort_events, len(eq(3)));
+        let qd_abort = abort_events[0].2;
         verify_that!(
             abort_events,
             elements_are![
-                eq(&("ExecutorStart_hook", qd_abort)),
-                eq(&("ExecutorRun_hook", qd_abort)),
+                eq(&("ExecutorStart_hook", "start", qd_abort)),
+                eq(&("ExecutorRun_hook", "start", qd_abort)),
+                eq(&("ExecutorRun_hook", "end", qd_abort)),
             ]
         )?;
         verify_that!(
             super::read_trace(filename),
             contains(eq(&("xact_callback", "ABORT")))
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn cursor_fetch_and_with_hold_errors_unwind_active_executor_run_only() -> Result<()> {
+        let filename = "cursor_fetch_and_with_hold_errors_unwind_active_executor_run_only";
+        let mut client = super::setup_test(filename);
+
+        // 1. FETCH failing inside a transaction unwinds from ExecutorRun_hook(start) directly to
+        //    xact_callback(ABORT), leaving sibling idle cursor unmarked and skipping ExecutorEnd_hook.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        client.simple_query(
+            "DECLARE c_bad CURSOR FOR SELECT 1/x FROM generate_series(0, 1) AS g(x)",
+        )?;
+        client.simple_query("DECLARE c_idle CURSOR FOR SELECT 2")?;
+        assert_that!(client.simple_query("FETCH 1 FROM c_bad"), err(anything()));
+        client.check_connection()?;
+        client.simple_query("ROLLBACK")?;
+
+        let tx_events = cursor_lifecycle(filename);
+        let tx_qds: Vec<&'static str> = tx_events
+            .iter()
+            .filter_map(|e| match e {
+                CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    qd,
+                    ..
+                } => Some(*qd),
+                _ => None,
+            })
+            .collect();
+        assert_that!(tx_qds, len(eq(2)));
+        let (qd_bad, qd_idle) = (tx_qds[0], tx_qds[1]);
+        assert_that!(qd_bad, not(eq(qd_idle)));
+
+        verify_that!(
+            tx_events,
+            elements_are![
+                // BEGIN
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 1,
+                }),
+                // DECLARE c_bad
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_bad,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 1,
+                }),
+                // DECLARE c_idle
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_idle,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 1,
+                }),
+                // FETCH 1 FROM c_bad -> unwinds from ExecutorRun_hook(start) to ABORT
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_bad,
+                }),
+                eq(&CursorLifecycleEvent::Xact { phase: "ABORT" }),
+                // ROLLBACK from TBLOCK_ABORT
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 1,
+                }),
+            ]
+        )?;
+
+        // 2. FETCH failing inside SAVEPOINT on an outer cursor marks that active outer cursor
+        //    PORTAL_FAILED on ABORT_SUB (skipping ExecutorFinish/ExecutorEnd even at COMMIT),
+        //    while preserving the idle outer cursor for FETCH, CLOSE, and COMMIT.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        client.simple_query(
+            "DECLARE c_bad CURSOR FOR SELECT 1/x FROM generate_series(0, 1) AS g(x)",
+        )?;
+        client.simple_query("DECLARE c_idle CURSOR FOR SELECT 2")?;
+        client.simple_query("SAVEPOINT s1")?;
+        assert_that!(client.simple_query("FETCH 1 FROM c_bad"), err(anything()));
+        client.check_connection()?;
+        client.simple_query("ROLLBACK TO s1")?;
+        client.simple_query("FETCH 1 FROM c_idle")?;
+        client.simple_query("CLOSE c_idle")?;
+        client.simple_query("COMMIT")?;
+
+        let sp_events = cursor_lifecycle(filename);
+        let sp_qds: Vec<&'static str> = sp_events
+            .iter()
+            .filter_map(|e| match e {
+                CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    qd,
+                    ..
+                } => Some(*qd),
+                _ => None,
+            })
+            .collect();
+        assert_that!(sp_qds, len(eq(2)));
+        let (sp_bad, sp_idle) = (sp_qds[0], sp_qds[1]);
+        assert_that!(sp_bad, not(eq(sp_idle)));
+
+        verify_that!(
+            sp_events,
+            elements_are![
+                // BEGIN
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 1,
+                }),
+                // DECLARE c_bad
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: sp_bad,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 1,
+                }),
+                // DECLARE c_idle
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: sp_idle,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 1,
+                }),
+                // SAVEPOINT s1
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 2,
+                }),
+                eq(&CursorLifecycleEvent::Subxact {
+                    phase: "START_SUB",
+                    tx_subxid: 2,
+                    sub_id: 2,
+                    parent_sub_id: 1,
+                }),
+                // FETCH 1 FROM c_bad -> active outer portal unwinds to ABORT_SUB
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 2,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 2,
+                    qd: sp_bad,
+                }),
+                eq(&CursorLifecycleEvent::Subxact {
+                    phase: "ABORT_SUB",
+                    tx_subxid: 2,
+                    sub_id: 2,
+                    parent_sub_id: 1,
+                }),
+                // ROLLBACK TO s1 -> restarts as subxid 3
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 2,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 2,
+                }),
+                eq(&CursorLifecycleEvent::Subxact {
+                    phase: "START_SUB",
+                    tx_subxid: 3,
+                    sub_id: 3,
+                    parent_sub_id: 1,
+                }),
+                // FETCH 1 FROM c_idle
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 3,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 3,
+                    qd: sp_idle,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "end",
+                    subxid: 3,
+                    qd: sp_idle,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 3,
+                }),
+                // CLOSE c_idle
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 3,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorFinish_hook",
+                    phase: "start",
+                    subxid: 3,
+                    qd: sp_idle,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorFinish_hook",
+                    phase: "end",
+                    subxid: 3,
+                    qd: sp_idle,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorEnd_hook",
+                    phase: "start",
+                    subxid: 3,
+                    qd: sp_idle,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 3,
+                }),
+                // COMMIT -> c_bad was already marked PORTAL_FAILED so it skips ExecutorFinish/ExecutorEnd
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 3,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 3,
+                }),
+                eq(&CursorLifecycleEvent::Subxact {
+                    phase: "OTHER_SUB",
+                    tx_subxid: 3,
+                    sub_id: 3,
+                    parent_sub_id: 1,
+                }),
+                eq(&CursorLifecycleEvent::Subxact {
+                    phase: "COMMIT_SUB",
+                    tx_subxid: 3,
+                    sub_id: 3,
+                    parent_sub_id: 1,
+                }),
+                eq(&CursorLifecycleEvent::Xact {
+                    phase: "PRE_COMMIT",
+                }),
+                eq(&CursorLifecycleEvent::Xact { phase: "COMMIT" }),
+            ]
+        )?;
+
+        // 3. WITH HOLD cursor failing during COMMIT materialization runs ExecutorRun_hook(start)
+        //    after COMMIT's ProcessUtility_hook(end) and unwinds directly to ABORT.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        client.simple_query(
+            "DECLARE c_hold_err CURSOR WITH HOLD FOR SELECT 1/x FROM generate_series(0, 1) AS g(x)",
+        )?;
+        assert_that!(client.simple_query("COMMIT"), err(anything()));
+        client.check_connection()?;
+
+        let hold_events = cursor_lifecycle(filename);
+        let qd_hold = hold_events
+            .iter()
+            .find_map(|e| match e {
+                CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    qd,
+                    ..
+                } => Some(*qd),
+                _ => None,
+            })
+            .expect("expected ExecutorStart_hook");
+
+        verify_that!(
+            hold_events,
+            elements_are![
+                // BEGIN
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 1,
+                }),
+                // DECLARE ... WITH HOLD
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_hold,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 1,
+                }),
+                // COMMIT -> PersistHoldablePortal enters ExecutorRun_hook(start) then unwinds to ABORT
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_hold,
+                }),
+                eq(&CursorLifecycleEvent::Xact { phase: "ABORT" }),
+            ]
         )
     }
 }
