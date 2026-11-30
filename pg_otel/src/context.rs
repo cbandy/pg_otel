@@ -5,7 +5,8 @@ mod sqlcommenter;
 use self::sqlcommenter::CommenterIterator;
 use crate::Str;
 use core::cell::Cell;
-use pgrx::{pg_sys, void_mut_ptr};
+use pgrx::pg_sys;
+use pgrx::void_mut_ptr;
 use std::rc::Rc;
 
 thread_local! {

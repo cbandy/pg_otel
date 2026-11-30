@@ -3,6 +3,7 @@
 mod config;
 mod context;
 mod encoding;
+mod execution;
 mod exporter;
 mod hooks;
 mod logging;
@@ -93,6 +94,7 @@ pub mod pg_test {
         vec![
             "otel.otlp_batch_max_delay = '10ms'",
             "otel.otlp_timeout = '5s'",
+            "max_prepared_transactions = 5",
             Box::leak(endpoint.into_boxed_str()),
             Box::leak(preload.into_boxed_str()),
         ]

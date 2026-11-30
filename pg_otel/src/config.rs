@@ -107,6 +107,8 @@ static GUC_TRACEPARENT: GucString = GucString::new(None);
 static GUC_TRACESTATE: GucString = GucString::new(None);
 
 thread_local! {
+    static TRACEPARENT_PENDING: Cell<bool> = const { Cell::new(false) };
+    static TRACESTATE_PENDING: Cell<bool> = const { Cell::new(false) };
     static UPDATING_SELF: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -354,21 +356,29 @@ pub fn define_guc_variables() {
             value: Option<ffi::CString>,
             source: GucSource::Type,
         ) -> Result<(), GucCheckError> {
-            let Some(v) = value else { return Ok(()) };
+            let Some(v) = value else {
+                if !UPDATING_SELF.get() {
+                    TRACEPARENT_PENDING.set(false);
+                }
+                return Ok(());
+            };
             let s = v.to_str().map_err(check_error)?;
 
             if !s.is_empty() {
                 if !UPDATING_SELF.get() {
-                    if source == GucSource::PGC_S_TEST {
+                    if !matches!(source, GucSource::PGC_S_CLIENT | GucSource::PGC_S_SESSION) {
                         return Err(check_error("cannot persist across restarts"));
                     }
-                    if crate::tracing::execution_depth() > 1 {
+                    if crate::execution::depth() > 0 {
                         return Err(check_error("cannot set inside a nested statement"));
                     }
                 }
                 let headers = crate::context::Headers::new(s, None);
                 crate::context::SpanContext::try_from(headers)
                     .map_err(|_| check_error("invalid traceparent format"))?;
+            }
+            if !UPDATING_SELF.get() {
+                TRACEPARENT_PENDING.set(!s.is_empty());
             }
             Ok(())
         }
@@ -392,16 +402,24 @@ pub fn define_guc_variables() {
             value: Option<ffi::CString>,
             source: GucSource::Type,
         ) -> Result<(), GucCheckError> {
-            let Some(v) = value else { return Ok(()) };
+            let Some(v) = value else {
+                if !UPDATING_SELF.get() {
+                    TRACESTATE_PENDING.set(false);
+                }
+                return Ok(());
+            };
             let s = v.to_str().map_err(check_error)?;
 
             if !s.is_empty() && !UPDATING_SELF.get() {
-                if source == GucSource::PGC_S_TEST {
+                if !matches!(source, GucSource::PGC_S_CLIENT | GucSource::PGC_S_SESSION) {
                     return Err(check_error("cannot persist across restarts"));
                 }
-                if crate::tracing::execution_depth() > 1 {
+                if crate::execution::depth() > 0 {
                     return Err(check_error("cannot set inside a nested statement"));
                 }
+            }
+            if !UPDATING_SELF.get() {
+                TRACESTATE_PENDING.set(!s.is_empty());
             }
             Ok(())
         }
@@ -682,14 +700,39 @@ pub fn set_trace_context(traceparent: &str, tracestate: &str) {
             pg_sys::GucSource::PGC_S_SESSION, // highest precedence
             pg_sys::PGERROR as i32,
         );
+    } else if GUC_TRACESTATE.as_cstr().is_some() {
+        GucString::set::<1>(
+            c"otel.tracestate",
+            "",
+            pg_sys::GucContext::PGC_INTERNAL, // part of an internal operation
+            pg_sys::GucSource::PGC_S_SESSION, // highest precedence
+            pg_sys::PGERROR as i32,
+        );
     }
     UPDATING_SELF.set(false);
 }
 
 /// Consumes and clears incoming W3C trace context from session GUCs `otel.traceparent` and `otel.tracestate`.
 pub fn take_trace_context() -> Option<crate::context::SpanContext> {
-    let ctx = read_trace_context();
-    if ctx.is_some() || GUC_TRACEPARENT.as_cstr().is_some() || GUC_TRACESTATE.as_cstr().is_some() {
+    let tp_pending = TRACEPARENT_PENDING.replace(false);
+    let ts_pending = TRACESTATE_PENDING.replace(false);
+
+    let ctx = if tp_pending {
+        GUC_TRACEPARENT
+            .as_cstr()
+            .and_then(|c| c.to_str().ok())
+            .and_then(|tp_str| {
+                let ts_str = ts_pending
+                    .then(|| GUC_TRACESTATE.as_cstr().and_then(|s| s.to_str().ok()))
+                    .flatten();
+                let headers = crate::context::Headers::new(tp_str, ts_str);
+                crate::context::SpanContext::try_from(headers).ok()
+            })
+    } else {
+        None
+    };
+
+    if GUC_TRACEPARENT.as_cstr().is_some() || GUC_TRACESTATE.as_cstr().is_some() {
         clear_trace_context();
     }
     ctx

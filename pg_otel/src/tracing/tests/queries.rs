@@ -427,4 +427,655 @@ mod tests {
         let spans = harness.collect_spans(time::Duration::from_millis(100));
         verify_that!(spans, is_empty())
     }
+
+    #[pgrx::pg_test]
+    fn export_toggled_off_mid_statement_cleans_up() -> Result<()> {
+        let mut harness = TracingHarness::new()?;
+
+        // Case 1: Top-level DML toggles `otel.export_traces` off.
+        harness.enable_tracing()?;
+        harness.simple_query("SELECT set_config('otel.export_traces', 'off', false)")?;
+
+        let dml_spans = harness.collect_spans(time::Duration::from_secs(1));
+        verify_that!(
+            dml_spans,
+            elements_are![matches_pattern!(Span {
+                name: eq("SELECT"),
+                kind: eq(&(SpanKind::Server as i32)),
+                status: is_empty(),
+                parent_span_id: is_empty(),
+                ..
+            })]
+        )?;
+
+        harness.simple_query(
+            "SET otel.traceparent = '00-11111111111111111111111111111111-2222222222222222-01'",
+        )?;
+        harness.enable_tracing()?;
+        harness.simple_query("SELECT 1")?;
+        let next_spans = harness.collect_spans(time::Duration::from_secs(1));
+        verify_that!(
+            next_spans,
+            elements_are![matches_pattern!(Span {
+                name: eq("SELECT"),
+                trace_id: eq(&vec![0x11u8; 16]),
+                parent_span_id: eq(&vec![0x22u8; 8]),
+                ..
+            })]
+        )?;
+
+        // Case 2: Nested statement inside `DO` toggles `otel.export_traces` off.
+        harness.enable_tracing()?;
+        harness.simple_query("SET otel.trace_nested_statements = 2")?;
+        harness.simple_query(
+            "DO $$ BEGIN PERFORM set_config('otel.export_traces', 'off', false); END $$",
+        )?;
+
+        let do_spans = harness.collect_spans_count(2, time::Duration::from_secs(1));
+        let do_span = do_spans.iter().find(|s| s.name == "DO").or_fail()?;
+        verify_that!(
+            do_spans,
+            elements_are![
+                matches_pattern!(Span {
+                    name: eq("SELECT"),
+                    kind: eq(&(SpanKind::Internal as i32)),
+                    trace_id: eq(&do_span.trace_id),
+                    parent_span_id: eq(&do_span.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("DO"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    parent_span_id: is_empty(),
+                    ..
+                }),
+            ]
+        )?;
+
+        harness.simple_query(
+            "SET otel.traceparent = '00-33333333333333333333333333333333-4444444444444444-01'",
+        )?;
+        harness.enable_tracing()?;
+        harness.simple_query("SELECT 1")?;
+        let next_spans = harness.collect_spans(time::Duration::from_secs(1));
+        verify_that!(
+            next_spans,
+            elements_are![matches_pattern!(Span {
+                name: eq("SELECT"),
+                trace_id: eq(&vec![0x33u8; 16]),
+                parent_span_id: eq(&vec![0x44u8; 8]),
+                ..
+            })]
+        )?;
+
+        // Case 3: `export_logs = on` remains active when `export_traces` toggles off inside `DO`.
+        harness.enable_telemetry("traces,logs")?;
+        harness.simple_query("SET otel.trace_nested_statements = 2")?;
+        harness.simple_query(
+            "DO $$ BEGIN PERFORM set_config('otel.export_traces', 'off', false); END $$",
+        )?;
+
+        let log_do_spans = harness.collect_spans_count(2, time::Duration::from_secs(1));
+        verify_that!(log_do_spans, len(eq(2)))?;
+        harness.simple_query("SET otel.export_logs = off")?;
+        harness.simple_query(
+            "SET otel.traceparent = '00-77777777777777777777777777777777-8888888888888888-01'",
+        )?;
+
+        Ok(())
+    }
+
+    #[pgrx::pg_test]
+    fn export_toggled_off_then_on_inside_do_preserves_outer_scope() -> Result<()> {
+        let mut harness = TracingHarness::new()?;
+        harness.enable_tracing()?;
+        harness.simple_query("SET otel.trace_nested_statements = 5")?;
+        harness.simple_query(
+            "DO $$
+            BEGIN
+                PERFORM set_config('otel.export_traces', 'off', false);
+                PERFORM set_config('otel.export_traces', 'on', false);
+                PERFORM 1;
+            END $$",
+        )?;
+
+        let all_spans = harness.collect_spans_count(3, time::Duration::from_secs(1));
+        let do_span = all_spans.iter().find(|s| s.name == "DO").or_fail()?;
+        verify_that!(
+            all_spans,
+            elements_are![
+                matches_pattern!(Span {
+                    name: eq("SELECT"),
+                    kind: eq(&(SpanKind::Internal as i32)),
+                    trace_id: eq(&do_span.trace_id),
+                    parent_span_id: eq(&do_span.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("SELECT"),
+                    kind: eq(&(SpanKind::Internal as i32)),
+                    trace_id: eq(&do_span.trace_id),
+                    parent_span_id: eq(&do_span.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("DO"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    parent_span_id: is_empty(),
+                    ..
+                }),
+            ]
+        )?;
+
+        harness.simple_query(
+            "SET otel.traceparent = '00-11111111111111111111111111111111-2222222222222222-01'",
+        )?;
+
+        Ok(())
+    }
+
+    #[pgrx::pg_test]
+    fn extended_query_portal_suspension_interleaves_and_aborts() -> Result<()> {
+        let mut harness = TracingHarness::new()?;
+        harness.enable_tracing()?;
+
+        // Case 1: Interleaved query and SET otel.traceparent succeed while a portal is suspended,
+        // under both nested_statements = 0 and > 0.
+        for nested in [0, 5] {
+            scoped_trace!("nested={nested}");
+            harness.simple_query(&format!("SET otel.trace_nested_statements = {nested}"))?;
+
+            {
+                let mut tx = harness.client.transaction()?;
+                let stmt = tx.prepare("SELECT i FROM generate_series(1, 3) AS i")?;
+                let portal = tx.bind(&stmt, &[])?;
+
+                let rows1 = tx.query_portal(&portal, 1)?;
+                assert_that!(rows1, len(eq(1)));
+
+                tx.simple_query(
+                    "SET otel.traceparent = '00-11111111111111111111111111111111-2222222222222222-01'",
+                )?;
+                tx.simple_query("SELECT 99")?;
+
+                let rows2 = tx.query_portal(&portal, 0)?;
+                assert_that!(rows2, len(eq(2)));
+
+                drop(portal);
+                tx.commit()?;
+            }
+
+            let spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+            let xact = spans.last().or_fail()?;
+            verify_that!(
+                spans,
+                elements_are![
+                    // Interleaved SELECT 99 finishes first as a Server sibling under TRANSACTION
+                    // using the SET otel.traceparent override + link to TRANSACTION.
+                    matches_pattern!(Span {
+                        name: eq("SELECT"),
+                        kind: eq(&(SpanKind::Server as i32)),
+                        status: is_empty(),
+                        trace_id: eq(&vec![0x11u8; 16]),
+                        parent_span_id: eq(&vec![0x22u8; 8]),
+                        links: elements_are![matches_pattern!(Link {
+                            trace_id: eq(&xact.trace_id),
+                            span_id: eq(&xact.span_id),
+                            ..
+                        })],
+                        ..
+                    }),
+                    // Portal closes and exports as a Server span under TRANSACTION.
+                    matches_pattern!(Span {
+                        name: eq("SELECT"),
+                        kind: eq(&(SpanKind::Server as i32)),
+                        status: is_empty(),
+                        trace_id: eq(&xact.trace_id),
+                        parent_span_id: eq(&xact.span_id),
+                        ..
+                    }),
+                    matches_pattern!(Span {
+                        name: eq("COMMIT"),
+                        kind: eq(&(SpanKind::Server as i32)),
+                        status: is_empty(),
+                        trace_id: eq(&xact.trace_id),
+                        parent_span_id: eq(&xact.span_id),
+                        ..
+                    }),
+                    matches_pattern!(Span {
+                        name: eq("TRANSACTION"),
+                        kind: eq(&(SpanKind::Server as i32)),
+                        status: is_empty(),
+                        parent_span_id: is_empty(),
+                        ..
+                    }),
+                ]
+            )?;
+        }
+
+        // Case 2: Planning error while a portal is suspended emits the error span without marking
+        // the idle suspended portal as error.
+        {
+            let mut tx = harness.client.transaction()?;
+            let stmt = tx.prepare("SELECT i FROM generate_series(1, 3) AS i")?;
+            let portal = tx.bind(&stmt, &[])?;
+
+            let rows1 = tx.query_portal(&portal, 1)?;
+            assert_that!(rows1, len(eq(1)));
+
+            verify_that!(tx.simple_query("SELECT 1/0"), err(anything()))?;
+            drop(portal);
+            tx.rollback()?;
+        }
+
+        let abort_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+        let abort_xact = abort_spans.last().or_fail()?;
+        verify_that!(
+            abort_spans,
+            unordered_elements_are![
+                matches_pattern!(Span {
+                    name: eq("postgresql"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: some(eq(&SpanStatus::error(""))),
+                    trace_id: eq(&abort_xact.trace_id),
+                    parent_span_id: eq(&abort_xact.span_id),
+                    attributes: contains(eq(&KeyValue::new_string(
+                        "db.response.status_code",
+                        "22012"
+                    ))),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("SELECT"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: is_empty(),
+                    trace_id: eq(&abort_xact.trace_id),
+                    parent_span_id: eq(&abort_xact.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("ROLLBACK"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: is_empty(),
+                    trace_id: eq(&abort_xact.trace_id),
+                    parent_span_id: eq(&abort_xact.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("TRANSACTION"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: some(eq(&SpanStatus::error(""))),
+                    parent_span_id: is_empty(),
+                    attributes: contains(eq(&KeyValue::new_string(
+                        "db.response.status_code",
+                        "22012"
+                    ))),
+                    ..
+                }),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn detached_portal_error_does_not_taint_suspended_portal_or_emit_unstarted_span() -> Result<()>
+    {
+        let mut harness = TracingHarness::new()?;
+        harness.enable_tracing()?;
+
+        // Case 1: Interleaved Bind(P1) -> Bind(P2) -> Execute(P1) fails in ExecutorRun -> ROLLBACK.
+        // P2 must be detached before P1 runs so P2 is not marked failed and no unstarted
+        // "postgresql" error span is emitted.
+        {
+            let mut tx = harness.client.transaction()?;
+            let s1 = tx.prepare("SELECT 1/x FROM generate_series(0, 1) AS g(x)")?;
+            let p1 = tx.bind(&s1, &[])?;
+            let s2 = tx.prepare("SELECT 2")?;
+            let p2 = tx.bind(&s2, &[])?;
+
+            verify_that!(tx.query_portal(&p1, 1), err(anything()))?;
+            drop(p2);
+            drop(p1);
+            tx.rollback()?;
+        }
+
+        let interleaved_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+        let interleaved_xact = interleaved_spans.last().or_fail()?;
+        verify_that!(
+            interleaved_spans,
+            unordered_elements_are![
+                matches_pattern!(Span {
+                    name: eq("SELECT"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: some(eq(&SpanStatus::error(""))),
+                    trace_id: eq(&interleaved_xact.trace_id),
+                    parent_span_id: eq(&interleaved_xact.span_id),
+                    attributes: contains(eq(&KeyValue::new_string(
+                        "db.response.status_code",
+                        "22012"
+                    ))),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("SELECT"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: is_empty(),
+                    trace_id: eq(&interleaved_xact.trace_id),
+                    parent_span_id: eq(&interleaved_xact.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("ROLLBACK"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: is_empty(),
+                    trace_id: eq(&interleaved_xact.trace_id),
+                    parent_span_id: eq(&interleaved_xact.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("TRANSACTION"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: some(eq(&SpanStatus::error(""))),
+                    parent_span_id: is_empty(),
+                    attributes: contains(eq(&KeyValue::new_string(
+                        "db.response.status_code",
+                        "22012"
+                    ))),
+                    ..
+                }),
+            ]
+        )?;
+
+        // Case 2: Detached portal resumes and fails inside SAVEPOINT while STATEMENT_STACK is
+        // empty, then recovers with ROLLBACK TO SAVEPOINT -> COMMIT without emitting a bogus
+        // unstarted "postgresql" error span.
+        {
+            let mut tx = harness.client.transaction()?;
+            let s1 = tx.prepare("SELECT 1/x FROM generate_series(1, -1, -1) AS g(x)")?;
+            let p1 = tx.bind(&s1, &[])?;
+
+            assert_that!(tx.query_portal(&p1, 1)?, len(eq(1)));
+            tx.simple_query("SELECT 99")?;
+            tx.simple_query("SAVEPOINT s1")?;
+            verify_that!(tx.query_portal(&p1, 0), err(anything()))?;
+            tx.simple_query("ROLLBACK TO SAVEPOINT s1")?;
+            drop(p1);
+            tx.commit()?;
+        }
+
+        let sp_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+        let sp_xact = sp_spans.last().or_fail()?;
+        verify_that!(
+            sp_spans,
+            unordered_elements_are![
+                matches_pattern!(Span {
+                    name: eq("SELECT"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: is_empty(),
+                    trace_id: eq(&sp_xact.trace_id),
+                    parent_span_id: eq(&sp_xact.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("SAVEPOINT"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: is_empty(),
+                    trace_id: eq(&sp_xact.trace_id),
+                    parent_span_id: eq(&sp_xact.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("SELECT"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: some(eq(&SpanStatus::error(""))),
+                    trace_id: eq(&sp_xact.trace_id),
+                    parent_span_id: eq(&sp_xact.span_id),
+                    attributes: contains(eq(&KeyValue::new_string(
+                        "db.response.status_code",
+                        "22012"
+                    ))),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("ROLLBACK"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: is_empty(),
+                    trace_id: eq(&sp_xact.trace_id),
+                    parent_span_id: eq(&sp_xact.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("COMMIT"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: is_empty(),
+                    trace_id: eq(&sp_xact.trace_id),
+                    parent_span_id: eq(&sp_xact.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("TRANSACTION"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: is_empty(),
+                    parent_span_id: is_empty(),
+                    ..
+                }),
+            ]
+        )?;
+
+        // Case 3: Immediate AFTER INSERT trigger error unwinding inside ExecutorFinish_hook.
+        harness.simple_query(
+            "SET otel.export_traces = off;
+             CREATE TEMP TABLE t_aft_err (id int);
+             CREATE OR REPLACE FUNCTION fn_aft_err_trig() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF NEW.id = 0 THEN
+                     RAISE EXCEPTION 'after boom';
+                 END IF;
+                 RETURN NULL;
+             END;
+             $$;
+             CREATE TRIGGER tr_aft_err AFTER INSERT ON t_aft_err
+                 FOR EACH ROW EXECUTE FUNCTION fn_aft_err_trig();",
+        )?;
+        harness.enable_tracing()?;
+        verify_that!(
+            harness.simple_query("INSERT INTO t_aft_err VALUES (0)"),
+            err(anything())
+        )?;
+
+        let aft_spans =
+            harness.collect_spans_until(time::Duration::from_secs(2), |spans, _| !spans.is_empty());
+        verify_that!(
+            aft_spans,
+            elements_are![matches_pattern!(Span {
+                name: eq("INSERT"),
+                kind: eq(&(SpanKind::Server as i32)),
+                status: some(eq(&SpanStatus::error(""))),
+                parent_span_id: is_empty(),
+                attributes: contains(eq(&KeyValue::new_string(
+                    "db.response.status_code",
+                    "P0001"
+                ))),
+                ..
+            })]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn resumed_suspended_portal_preserves_nested_parenting_and_log_correlation() -> Result<()> {
+        let mut harness = TracingHarness::new()?;
+
+        harness.simple_query(
+            "CREATE OR REPLACE FUNCTION fn_portal_nested(i int) RETURNS int LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM i;
+                 RAISE NOTICE 'portal row %', i;
+                 RETURN i;
+             END;
+             $$;
+             SET log_statement = 'none';
+             SET log_min_messages = 'notice';",
+        )?;
+
+        harness.enable_telemetry("traces,logs")?;
+        harness.simple_query("SET otel.trace_nested_statements = 5")?;
+
+        {
+            let mut tx = harness.client.transaction()?;
+            let stmt = tx.prepare("SELECT fn_portal_nested(i) FROM generate_series(1, 2) AS i")?;
+            let portal = tx.bind(&stmt, &[])?;
+
+            assert_that!(tx.query_portal(&portal, 1)?, len(eq(1)));
+            tx.simple_query(
+                "SELECT 99 /* traceparent='00-11111111111111111111111111111111-2222222222222222-01' */",
+            )?;
+            assert_that!(tx.query_portal(&portal, 1)?, len(eq(1)));
+            assert_that!(tx.query_portal(&portal, 0)?, is_empty());
+
+            drop(portal);
+            tx.commit()?;
+        }
+
+        let spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+        let xact = spans.last().or_fail()?;
+        let portal_span = spans
+            .iter()
+            .find(|s| {
+                s.kind == SpanKind::Server as i32
+                    && s.name == "SELECT"
+                    && s.trace_id == xact.trace_id
+            })
+            .or_fail()?;
+
+        // Nested PERFORM calls from both the initial and resumed Execute runs parent under the
+        // portal span (`Internal`), while interleaved `SELECT 99` is a separate `Server` sibling.
+        let nested_selects: Vec<&Span> = spans
+            .iter()
+            .filter(|s| s.kind == SpanKind::Internal as i32 && s.name == "SELECT")
+            .collect();
+        verify_that!(nested_selects, len(eq(2)))?;
+        for child in nested_selects {
+            verify_that!(child.trace_id, eq(&portal_span.trace_id))?;
+            verify_that!(child.parent_span_id, eq(&portal_span.span_id))?;
+        }
+        verify_that!(
+            spans
+                .iter()
+                .filter(|s| s.kind == SpanKind::Server as i32 && s.name == "SELECT")
+                .count(),
+            eq(2)
+        )?;
+        verify_that!(portal_span.parent_span_id, eq(&xact.span_id))?;
+
+        let logs = harness.collect_logs_count(2, time::Duration::from_secs(2));
+        let notices: Vec<&LogRecord> = logs
+            .iter()
+            .filter(|l| l.severity_text == "NOTICE")
+            .collect();
+        verify_that!(notices, len(eq(2)))?;
+        for notice in notices {
+            verify_that!(notice.trace_id, eq(&portal_span.trace_id))?;
+            verify_that!(notice.span_id, eq(&portal_span.span_id))?;
+        }
+
+        Ok(())
+    }
+
+    #[pgrx::pg_test]
+    fn parallel_portal_sets_trace_guc_only_during_executor_run() -> Result<()> {
+        let mut harness = TracingHarness::new()?;
+
+        harness.simple_query(cfg_select! {
+            any(feature = "pg15") => {
+                "SET force_parallel_mode = regress; SET max_parallel_workers_per_gather = 1"
+            }
+            _ => {
+                "SET debug_parallel_query = regress; SET max_parallel_workers_per_gather = 1"
+            }
+        })?;
+        harness.simple_query(
+            "CREATE TABLE t_par_portal AS SELECT generate_series(1, 1000) AS id;
+             SET otel.trace_parallel_workers = on;",
+        )?;
+        harness.enable_tracing()?;
+
+        let show_guc = |tx: &mut postgres::Transaction<'_>| -> Result<String> {
+            for msg in tx.simple_query("SHOW otel.traceparent")? {
+                if let SimpleQueryMessage::Row(row) = msg {
+                    return Ok(row.get(0).unwrap_or_default().to_owned());
+                }
+            }
+            Ok(String::new())
+        };
+
+        {
+            let mut tx = harness.client.transaction()?;
+            let stmt = tx.prepare("SELECT count(*) FROM t_par_portal")?;
+            let portal = tx.bind(&stmt, &[])?;
+
+            // Binding (`ExecutorStart`) must not populate `otel.traceparent` while idle.
+            verify_that!(show_guc(&mut tx)?, eq(""))?;
+
+            assert_that!(tx.query_portal(&portal, 0)?, len(eq(1)));
+
+            // After `ExecutorRun` returns, `otel.traceparent` is clear again.
+            verify_that!(show_guc(&mut tx)?, eq(""))?;
+
+            drop(portal);
+            tx.commit()?;
+        }
+
+        let spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+        let xact = spans.last().or_fail()?;
+        let leader = spans
+            .iter()
+            .find(|s| s.name == "SELECT" && s.kind == SpanKind::Server as i32)
+            .or_fail()?;
+
+        verify_that!(
+            spans,
+            unordered_elements_are![
+                matches_pattern!(Span {
+                    name: eq("SHOW"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    parent_span_id: eq(&xact.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("SHOW"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    parent_span_id: eq(&xact.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("SELECT"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    status: is_empty(),
+                    trace_id: eq(&xact.trace_id),
+                    parent_span_id: eq(&xact.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("SELECT"),
+                    kind: eq(&(SpanKind::Internal as i32)),
+                    status: is_empty(),
+                    trace_id: eq(&xact.trace_id),
+                    parent_span_id: eq(&leader.span_id),
+                    span_id: not(eq(&leader.span_id)),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("COMMIT"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    parent_span_id: eq(&xact.span_id),
+                    ..
+                }),
+                matches_pattern!(Span {
+                    name: eq("TRANSACTION"),
+                    kind: eq(&(SpanKind::Server as i32)),
+                    parent_span_id: is_empty(),
+                    ..
+                }),
+            ]
+        )
+    }
 }
