@@ -121,6 +121,7 @@ mod tests {
                 eq(&("ExecutorRun_hook", "start")),
                 // fn_fmgr_set_plpgsql()
                 eq(&("guc_check_hook", "PGC_S_SESSION")),
+                eq(&("guc_assign_hook", "entry")),
                 eq(&("fmgr_hook", "START")),
                 // PERFORM 1
                 eq(&("post_parse_analyze_hook", "start")),
@@ -143,6 +144,7 @@ mod tests {
                 eq(&("planner_hook", "start")),
                 eq(&("planner_hook", "end")),
                 //
+                eq(&("guc_assign_hook", "entry")),
                 eq(&("fmgr_hook", "END")),
                 eq(&("ExecutorRun_hook", "end")),
                 eq(&("ExecutorFinish_hook", "start")),
@@ -231,6 +233,7 @@ mod tests {
                 eq(&("post_parse_analyze_hook", "end")),
                 eq(&("ProcessUtility_hook", "start")),
                 eq(&("guc_check_hook", "PGC_S_SESSION")),
+                eq(&("guc_assign_hook", "entry")),
                 eq(&("fmgr_hook", "START")),
                 // PERFORM 1
                 eq(&("post_parse_analyze_hook", "start")),
@@ -248,6 +251,7 @@ mod tests {
                 eq(&("ExecutorEnd_hook", "start")),
                 eq(&("ExecutorEnd_hook", "end")),
                 //
+                eq(&("guc_assign_hook", "entry")),
                 eq(&("fmgr_hook", "END")),
                 eq(&("ProcessUtility_hook", "end")),
                 eq(&("xact_callback", "PRE_COMMIT")),
@@ -272,10 +276,14 @@ mod tests {
                 eq(&("ExecutorStart_hook", "end")),
                 eq(&("ExecutorRun_hook", "start")),
                 eq(&("guc_check_hook", "PGC_S_SESSION")),
+                eq(&("guc_assign_hook", "entry")),
                 eq(&("fmgr_hook", "START")),
+                eq(&("guc_assign_hook", "entry")),
                 eq(&("fmgr_hook", "END")),
                 eq(&("guc_check_hook", "PGC_S_SESSION")),
+                eq(&("guc_assign_hook", "entry")),
                 eq(&("fmgr_hook", "START")),
+                eq(&("guc_assign_hook", "entry")),
                 eq(&("fmgr_hook", "END")),
                 eq(&("ExecutorRun_hook", "end")),
                 eq(&("ExecutorFinish_hook", "start")),
@@ -310,6 +318,7 @@ mod tests {
                 eq(&("post_parse_analyze_hook", "end")),
                 eq(&("ProcessUtility_hook", "start")),
                 eq(&("guc_check_hook", "PGC_S_SESSION")),
+                eq(&("guc_assign_hook", "entry")),
                 eq(&("fmgr_hook", "START")),
                 // PERFORM 1
                 eq(&("post_parse_analyze_hook", "start")),
@@ -327,6 +336,7 @@ mod tests {
                 eq(&("ExecutorEnd_hook", "start")),
                 eq(&("ExecutorEnd_hook", "end")),
                 //
+                eq(&("guc_assign_hook", "entry")),
                 eq(&("fmgr_hook", "END")),
                 eq(&("ProcessUtility_hook", "end")),
                 eq(&("xact_callback", "PRE_COMMIT")),
@@ -729,6 +739,7 @@ mod tests {
                 eq(&("ExecutorStart_hook", "end")),
                 eq(&("ExecutorRun_hook", "start")),
                 eq(&("guc_check_hook", "PGC_S_SESSION")),
+                eq(&("guc_assign_hook", "entry")),
                 eq(&("fmgr_hook", "START")),
                 eq(&("post_parse_analyze_hook", "start")),
                 eq(&("post_parse_analyze_hook", "end")),
@@ -742,6 +753,7 @@ mod tests {
                 eq(&("fmgr_hook", "ABORT")),
                 eq(&("emit_log_hook", "entry")), // ERROR: division by zero
                 eq(&("xact_callback", "ABORT")),
+                eq(&("guc_assign_hook", "entry")),
             ]
         )?;
 
@@ -866,11 +878,13 @@ mod tests {
                 eq(&("post_parse_analyze_hook", "end")),
                 eq(&("planner_hook", "start")),
                 eq(&("guc_check_hook", "PGC_S_SESSION")),
+                eq(&("guc_assign_hook", "entry")),
                 eq(&("fmgr_hook", "START")),
                 eq(&("post_parse_analyze_hook", "start")),
                 eq(&("post_parse_analyze_hook", "end")),
                 eq(&("planner_hook", "start")),
                 eq(&("planner_hook", "end")),
+                eq(&("guc_assign_hook", "entry")),
                 eq(&("fmgr_hook", "END")),
                 eq(&("planner_hook", "end")),
                 eq(&("ExecutorStart_hook", "start")),
@@ -966,6 +980,7 @@ mod tests {
             ("ExecutorRun_hook", "start"),
             // Row 1 from SQL SRF (lazy eval leaves inner query open across fmgr_hook(END))
             ("guc_check_hook", "PGC_S_SESSION"),
+            ("guc_assign_hook", "entry"),
             ("fmgr_hook", "START"),
         ];
 
@@ -996,6 +1011,7 @@ mod tests {
             ("ExecutorStart_hook", "end"),
             ("ExecutorRun_hook", "start"),
             ("ExecutorRun_hook", "end"),
+            ("guc_assign_hook", "entry"),
             ("fmgr_hook", "END"),
             // Outer ExecutorRun ends because of LIMIT 1
             ("ExecutorRun_hook", "end"),
