@@ -5,6 +5,10 @@
 //! These tests document what PostgreSQL actually does across versions: hook invocation order,
 //! statement offsets, transaction state predicates, and runtime globals. `pg_otel` relies on the
 //! behavior identified here.
+//!
+//! Version conditionals (`cfg_select!`) in this file list every supported `pgXX` feature
+//! explicitly instead of using a `_ =>` catch-all so adding a new PostgreSQL release forces
+//! compile-time verification of hook signatures.
 
 #![allow(clippy::missing_safety_doc)]
 
