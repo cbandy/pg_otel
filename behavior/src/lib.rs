@@ -14,7 +14,7 @@
 
 use pgrx::pg_sys;
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::{ffi, fs, path, ptr};
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -22,6 +22,7 @@ mod tests;
 
 pgrx::pg_module_magic!(name, version);
 
+static EXIT_CALLBACKS_PID: AtomicI32 = AtomicI32::new(0);
 static SEQUENCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static GUC_GUC_PARAM: pgrx::guc::GucSetting<Option<ffi::CString>> =
     pgrx::guc::GucSetting::<Option<ffi::CString>>::new(None);
@@ -97,6 +98,7 @@ pub extern "C-unwind" fn _PG_init() {
             port: *mut pg_sys::libpq::be::Port,
             status: std::os::raw::c_int,
         ) {
+            ensure_exit_callbacks();
             let phase = if status == pg_sys::STATUS_OK as std::os::raw::c_int {
                 "STATUS_OK"
             } else {
@@ -813,7 +815,31 @@ fn format_offsets(loc_len: Option<(i32, i32)>, sql: Option<&str>) -> String {
     }
 }
 
+fn ensure_exit_callbacks() {
+    if unsafe { !pg_sys::IsUnderPostmaster || pg_sys::proc_exit_inprogress } {
+        return;
+    }
+    let pid = unsafe { pg_sys::MyProcPid };
+    if pid > 0 && EXIT_CALLBACKS_PID.swap(pid, Ordering::Relaxed) != pid {
+        unsafe {
+            pg_sys::before_shmem_exit(Some(before_shmem_exit_cb), pg_sys::Datum::null());
+            pg_sys::on_shmem_exit(Some(on_shmem_exit_cb), pg_sys::Datum::null());
+        }
+    }
+}
+
+#[pgrx::pg_guard]
+unsafe extern "C-unwind" fn before_shmem_exit_cb(code: std::os::raw::c_int, _arg: pg_sys::Datum) {
+    log_event("before_shmem_exit", "entry", &format!("code={code}"));
+}
+
+#[pgrx::pg_guard]
+unsafe extern "C-unwind" fn on_shmem_exit_cb(code: std::os::raw::c_int, _arg: pg_sys::Datum) {
+    log_event("on_shmem_exit", "entry", &format!("code={code}"));
+}
+
 fn log_event(hook_name: &str, phase: &str, details: &str) {
+    ensure_exit_callbacks();
     if unsafe { pg_sys::DataDir.is_null() } {
         return;
     }
@@ -828,6 +854,7 @@ fn log_event(hook_name: &str, phase: &str, details: &str) {
     let worker = unsafe { pg_sys::ParallelWorkerNumber };
     let in_parallel_mode = unsafe { pg_sys::IsInParallelMode() };
     let trigger_depth = unsafe { pg_sys::pg_trigger_depth(ptr::null_mut()).value() } as i32;
+    let proc_exit = unsafe { pg_sys::proc_exit_inprogress };
     let dqs = unsafe {
         let ptr = pg_sys::debug_query_string;
         if ptr.is_null() {
@@ -851,7 +878,7 @@ fn log_event(hook_name: &str, phase: &str, details: &str) {
     {
         // Format the line first for an atomic write; `writeln!` does not.
         let line = format!(
-            "{pid}\t{next}\t{hook_name}\t{phase}\t{tx_state}\t{tx_block}\t{tx_aborted}\t{tx_sub}\t{tx_subxid}\t{worker}\t{in_parallel_mode}\t{trigger_depth}\t{dqs}\t{details}\n"
+            "{pid}\t{next}\t{hook_name}\t{phase}\t{tx_state}\t{tx_block}\t{tx_aborted}\t{tx_sub}\t{tx_subxid}\t{worker}\t{in_parallel_mode}\t{trigger_depth}\t{proc_exit}\t{dqs}\t{details}\n"
         );
         if let Ok(n) = file.write(line.as_bytes()) {
             assert_eq!(n, line.len());
