@@ -22,7 +22,7 @@ jobs:
   lint:
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         uses: ./.github/actions/install-rust
@@ -54,7 +54,7 @@ jobs:
       - id: date
         run: date -u '+iso-year=%Y%niso-month=%Y-%m%niso-week=%G-W%V' >> "${GITHUB_OUTPUT}"
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - id: rust
         name: Install Rust toolchain
@@ -72,7 +72,7 @@ jobs:
 
       - id: cache-cargo
         name: Cache Cargo build
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: cargo-${{ matrix.runner }}-${{ steps.rust.outputs.version }}-${{ steps.date.outputs.iso-week }}-${{ hashFiles('**/Cargo.toml') }}
           path: |
@@ -92,7 +92,7 @@ jobs:
 
       - id: cache-pgrx
         name: Cache cargo-pgrx
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: cargo-pgrx-${{ matrix.runner }}-${{ steps.versions.outputs.pgrx }}
           path: ~/.cargo/bin/cargo-pgrx
@@ -127,7 +127,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           fail_ci_if_error: false
           files: lcov.info

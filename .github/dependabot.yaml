@@ -1,0 +1,24 @@
+# https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference
+# $schema: https://json.schemastore.org/dependabot-2.0.json
+
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    schedule: { interval: weekly }
+    directories:
+      - / # root here means `/.github/workflows`
+      - /.github/actions/*
+    groups:
+      github-actions:
+        { patterns: ['*'], applies-to: version-updates }
+      github-actions-security:
+        { patterns: ['*'], applies-to: security-updates }
+
+  - package-ecosystem: cargo
+    schedule: { interval: weekly }
+    directories:
+      - / # includes `workspace.members`
+    open-pull-requests-limit: 0 # no version-updates
+    groups:
+      cargo-security:
+        { patterns: ['*'], applies-to: security-updates }
