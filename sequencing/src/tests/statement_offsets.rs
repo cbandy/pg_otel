@@ -8,14 +8,30 @@ mod tests {
 
     /// Filters trace log lines to events that have SQL contents.
     fn pipeline_starts(filename: &str) -> Vec<&'static str> {
-        super::read_trace_lines(filename)
+        super::read_trace_rows(filename)
             .into_iter()
-            .filter(|line| {
-                line.starts_with("post_parse_analyze_hook\tstart")
-                    || line.starts_with("planner_hook\tstart")
-                    || line.starts_with("ExecutorStart_hook\tstart")
-                    || line.starts_with("ProcessUtility_hook\tstart")
-                    || line.starts_with("ExplainOneQuery_hook\tstart")
+            .filter_map(|row| {
+                let details = row
+                    .details
+                    .find("loc=")
+                    .map_or(row.details, |i| &row.details[i..]);
+                if row.phase == "start"
+                    && matches!(
+                        row.hook,
+                        "post_parse_analyze_hook"
+                            | "planner_hook"
+                            | "ExecutorStart_hook"
+                            | "ExplainOneQuery_hook"
+                            | "ProcessUtility_hook"
+                    )
+                {
+                    let projected: &'static str = Box::leak(
+                        format!("{}\t{}\t{details}", row.hook, row.phase).into_boxed_str(),
+                    );
+                    Some(projected)
+                } else {
+                    None
+                }
             })
             .collect()
     }

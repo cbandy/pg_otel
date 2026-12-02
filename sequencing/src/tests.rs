@@ -22,7 +22,13 @@ fn clear_trace(filename: &str) {
     );
 }
 
-fn read_trace(filename: &str) -> Vec<(&'static str, &'static str)> {
+struct TraceRow {
+    hook: &'static str,
+    phase: &'static str,
+    details: &'static str,
+}
+
+fn read_trace_rows(filename: &str) -> Vec<TraceRow> {
     let data = unsafe { ffi::CStr::from_ptr(pg_sys::DataDir) };
     let filepath =
         path::Path::new(&data.to_string_lossy().into_owned()).join(format!("{filename}.tsv"));
@@ -35,34 +41,22 @@ fn read_trace(filename: &str) -> Vec<(&'static str, &'static str)> {
     content
         .lines()
         .filter_map(|line| {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() >= 4 {
-                Some((parts[2], parts[3]))
-            } else {
-                None
-            }
+            let mut parts = line.splitn(5, '\t');
+            let _pid = parts.next()?;
+            let _seq = parts.next()?;
+            Some(TraceRow {
+                hook: parts.next()?,
+                phase: parts.next()?,
+                details: parts.next()?,
+            })
         })
         .collect()
 }
 
-fn read_trace_lines(filename: &str) -> Vec<&'static str> {
-    let data = unsafe { ffi::CStr::from_ptr(pg_sys::DataDir) };
-    let filepath =
-        path::Path::new(&data.to_string_lossy().into_owned()).join(format!("{filename}.tsv"));
-
-    let Ok(content) = fs::read_to_string(filepath) else {
-        return vec![];
-    };
-    let content: &'static str = Box::leak(content.into_boxed_str());
-
-    content
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
-            let _pid = parts.next()?;
-            let _seq = parts.next()?;
-            parts.next()
-        })
+fn read_trace(filename: &str) -> Vec<(&'static str, &'static str)> {
+    read_trace_rows(filename)
+        .into_iter()
+        .map(|row| (row.hook, row.phase))
         .collect()
 }
 
