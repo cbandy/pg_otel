@@ -505,4 +505,372 @@ mod tests {
 
         verify_that!(worker, container_eq(expected_worker))
     }
+
+    #[pgrx::pg_test]
+    fn parallel_mode_guc_action_save_succeeds_and_action_set_fails() -> Result<()> {
+        let filename = "parallel_mode_guc_action_save_succeeds_and_action_set_fails";
+        let mut client = super::setup_test(filename);
+        enable_parallel_regress(&mut client)?;
+        client.simple_query(
+            "CREATE FUNCTION fn_par_save() RETURNS int LANGUAGE plpgsql PARALLEL RESTRICTED \
+             SET behavior.guc_param = 'from_proconfig' AS $$ \
+             DECLARE x int; BEGIN SELECT v INTO x FROM (VALUES (1)) t(v); RETURN x; END; $$; \
+             CREATE FUNCTION fn_par_clear_fail() RETURNS int LANGUAGE plpgsql PARALLEL RESTRICTED \
+             SET behavior.guc_param = 'clear_on_executor_start' AS $$ \
+             DECLARE x int; BEGIN SELECT v INTO x FROM (VALUES (1)) t(v); RETURN x; END; $$;",
+        )?;
+
+        let project_parallel_rows =
+            |file: &str| -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+                super::read_trace_rows(file)
+                    .into_iter()
+                    .map(|row| {
+                        assert_eq!(row.worker, "-1");
+                        let detail = match (row.hook, row.phase) {
+                            (
+                                "ExecutorStart_hook" | "ExecutorRun_hook" | "ExecutorEnd_hook",
+                                "start",
+                            ) => {
+                                let without_qd =
+                                    row.details.split_once(' ').map_or(row.details, |(_, r)| r);
+                                without_qd
+                                    .split_once(" loc=")
+                                    .map_or(without_qd, |(h, _)| h)
+                            }
+                            ("emit_log_hook", "entry") => {
+                                let without_elevel =
+                                    row.details.split_once(' ').map_or(row.details, |(_, r)| r);
+                                without_elevel
+                                    .split_once(" message=")
+                                    .map_or(without_elevel, |(h, _)| h)
+                            }
+                            ("fmgr_hook", _) => row
+                                .details
+                                .split_once("param=")
+                                .map_or("", |(_, rest)| rest),
+                            ("guc_check_hook", _)
+                            | ("guc_assign_hook", _)
+                            | ("xact_callback", _) => row.details,
+                            _ => "",
+                        };
+                        (row.hook, row.phase, row.in_parallel_mode, detail)
+                    })
+                    .collect()
+            };
+
+        // Case 1: Routine proconfig (GUC_ACTION_SAVE) succeeds inside IsInParallelMode() == true.
+        super::clear_trace(filename);
+        client.simple_query("SELECT fn_par_save()")?;
+        verify_that!(
+            project_parallel_rows(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry", "false", "sqlstate=00000")),
+                eq(&("post_parse_analyze_hook", "start", "false", "")),
+                eq(&("post_parse_analyze_hook", "end", "false", "")),
+                eq(&("planner_hook", "start", "false", "")),
+                eq(&("planner_hook", "end", "false", "")),
+                eq(&("ExecutorStart_hook", "start", "false", "parallel_mode=true")),
+                eq(&("ExecutorCheckPerms_hook", "start", "false", "")),
+                eq(&("ExecutorCheckPerms_hook", "end", "false", "")),
+                eq(&("ExecutorStart_hook", "end", "false", "")),
+                eq(&(
+                    "ExecutorRun_hook",
+                    "start",
+                    "false",
+                    "count=0 parallel_mode=true"
+                )),
+                eq(&(
+                    "guc_check_hook",
+                    "PGC_S_SESSION",
+                    "true",
+                    r#"value="from_proconfig""#
+                )),
+                eq(&(
+                    "guc_assign_hook",
+                    "entry",
+                    "true",
+                    r#"value="from_proconfig""#
+                )),
+                eq(&("fmgr_hook", "START", "true", r#""from_proconfig""#)),
+                eq(&("post_parse_analyze_hook", "start", "true", "")),
+                eq(&("post_parse_analyze_hook", "end", "true", "")),
+                eq(&("planner_hook", "start", "true", "")),
+                eq(&("planner_hook", "end", "true", "")),
+                eq(&(
+                    "ExecutorStart_hook",
+                    "start",
+                    "true",
+                    r#"parallel_mode=true guc_param="from_proconfig""#
+                )),
+                eq(&("ExecutorCheckPerms_hook", "start", "true", "")),
+                eq(&("ExecutorCheckPerms_hook", "end", "true", "")),
+                eq(&("ExecutorStart_hook", "end", "true", "")),
+                eq(&(
+                    "ExecutorRun_hook",
+                    "start",
+                    "true",
+                    r#"count=1 parallel_mode=true guc_param="from_proconfig""#
+                )),
+                eq(&("ExecutorRun_hook", "end", "true", "")),
+                eq(&("ExecutorFinish_hook", "start", "true", "")),
+                eq(&("ExecutorFinish_hook", "end", "true", "")),
+                eq(&(
+                    "ExecutorEnd_hook",
+                    "start",
+                    "true",
+                    r#"parallel_mode=true guc_param="from_proconfig""#
+                )),
+                eq(&("ExecutorEnd_hook", "end", "true", "")),
+                eq(&("guc_assign_hook", "entry", "true", "value=none")),
+                eq(&("fmgr_hook", "END", "true", "")),
+                eq(&("ExecutorRun_hook", "end", "false", "")),
+                eq(&("ExecutorFinish_hook", "start", "false", "")),
+                eq(&("ExecutorFinish_hook", "end", "false", "")),
+                eq(&("ExecutorEnd_hook", "start", "false", "parallel_mode=true")),
+                eq(&("ExecutorEnd_hook", "end", "false", "")),
+                eq(&("xact_callback", "PRE_COMMIT", "false", "")),
+                eq(&("xact_callback", "COMMIT", "false", "")),
+            ]
+        )?;
+
+        // Case 2: set_config_option(..., GUC_ACTION_SET) in ExecutorStart_hook fails with 25000
+        // inside IsInParallelMode() == true.
+        super::clear_trace(filename);
+        assert_that!(
+            client.simple_query("SELECT fn_par_clear_fail()"),
+            err(predicate(|e: &postgres::Error| {
+                e.code() == Some(&postgres::error::SqlState::INVALID_TRANSACTION_STATE)
+            }))
+        );
+        client.check_connection()?;
+        let fail_rows = project_parallel_rows(filename);
+
+        client.simple_query(
+            "DROP FUNCTION fn_par_clear_fail(); \
+             DROP FUNCTION fn_par_save();",
+        )?;
+
+        verify_that!(
+            fail_rows,
+            elements_are![
+                eq(&("emit_log_hook", "entry", "false", "sqlstate=00000")),
+                eq(&("post_parse_analyze_hook", "start", "false", "")),
+                eq(&("post_parse_analyze_hook", "end", "false", "")),
+                eq(&("planner_hook", "start", "false", "")),
+                eq(&("planner_hook", "end", "false", "")),
+                eq(&("ExecutorStart_hook", "start", "false", "parallel_mode=true")),
+                eq(&("ExecutorCheckPerms_hook", "start", "false", "")),
+                eq(&("ExecutorCheckPerms_hook", "end", "false", "")),
+                eq(&("ExecutorStart_hook", "end", "false", "")),
+                eq(&(
+                    "ExecutorRun_hook",
+                    "start",
+                    "false",
+                    "count=0 parallel_mode=true"
+                )),
+                eq(&(
+                    "guc_check_hook",
+                    "PGC_S_SESSION",
+                    "true",
+                    r#"value="clear_on_executor_start""#
+                )),
+                eq(&(
+                    "guc_assign_hook",
+                    "entry",
+                    "true",
+                    r#"value="clear_on_executor_start""#
+                )),
+                eq(&("fmgr_hook", "START", "true", r#""clear_on_executor_start""#)),
+                eq(&("post_parse_analyze_hook", "start", "true", "")),
+                eq(&("post_parse_analyze_hook", "end", "true", "")),
+                eq(&("planner_hook", "start", "true", "")),
+                eq(&("planner_hook", "end", "true", "")),
+                eq(&(
+                    "ExecutorStart_hook",
+                    "start",
+                    "true",
+                    r#"parallel_mode=true guc_param="clear_on_executor_start""#
+                )),
+                eq(&("fmgr_hook", "ABORT", "true", r#""clear_on_executor_start""#)),
+                eq(&(
+                    "emit_log_hook",
+                    "entry",
+                    "true",
+                    r#"sqlstate=25000 guc_param="clear_on_executor_start""#
+                )),
+                eq(&(
+                    "xact_callback",
+                    "ABORT",
+                    "false",
+                    r#"guc_param="clear_on_executor_start""#
+                )),
+                eq(&("guc_assign_hook", "entry", "false", "value=none")),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn portal_max_rows_and_nested_parallel_mode_suppress_workers() -> Result<()> {
+        let filename = "portal_max_rows_and_nested_parallel_mode_suppress_workers";
+        let mut client = super::setup_test(filename);
+        client.simple_query("CREATE TABLE t_par_portal AS SELECT generate_series(1, 5) AS id")?;
+
+        // Part A: Extended-query Execute with max_rows > 0 suppresses parallel workers (and
+        // resumed Execute with max_rows == 0 also runs without spawning workers).
+        enable_parallel_regress(&mut client)?;
+        let stmt = client.prepare("SELECT id FROM t_par_portal")?;
+        super::clear_trace(filename);
+        {
+            let mut tx = client.transaction()?;
+            let portal = tx.bind(&stmt, &[])?;
+            let first = tx.query_portal(&portal, 1)?;
+            let rest = tx.query_portal(&portal, 0)?;
+            assert_eq!(first.len(), 1);
+            assert_eq!(rest.len(), 4);
+            tx.commit()?;
+        }
+
+        let portal_rows = super::read_trace_rows(filename);
+        let portal_workers: Vec<&'static str> = portal_rows
+            .iter()
+            .filter(|row| row.worker != "-1")
+            .map(|row| row.hook)
+            .collect();
+        let portal_exec_starts: Vec<(&'static str, &'static str)> = portal_rows
+            .iter()
+            .filter(|row| {
+                row.worker == "-1"
+                    && matches!(row.hook, "ExecutorStart_hook" | "ExecutorRun_hook")
+                    && row.phase == "start"
+            })
+            .map(|row| {
+                let without_qd = row.details.split_once(' ').map_or(row.details, |(_, r)| r);
+                let head = without_qd
+                    .split_once(" loc=")
+                    .map_or(without_qd, |(h, _)| h);
+                (row.hook, head)
+            })
+            .collect();
+
+        // Part B: Nested parallelModeNeeded query inside IsInParallelMode() == true suppresses
+        // nested parallel workers on the leader.
+        client.simple_query(
+            "SET parallel_setup_cost = 0; \
+             SET parallel_tuple_cost = 0; \
+             SET min_parallel_table_scan_size = 0; \
+             CREATE FUNCTION fn_par_inner_scan() RETURNS bigint LANGUAGE sql PARALLEL SAFE AS \
+             $$ SELECT count(*) FROM t_par_portal $$;",
+        )?;
+        super::clear_trace(filename);
+        client.simple_query(
+            "SELECT fn_par_inner_scan(), c FROM (SELECT count(*) AS c FROM t_par_portal) s",
+        )?;
+        let nested_exec_starts: Vec<(&'static str, &'static str, bool)> =
+            super::read_trace_rows(filename)
+                .into_iter()
+                .filter(|row| {
+                    row.worker == "-1" && row.hook == "ExecutorStart_hook" && row.phase == "start"
+                })
+                .map(|row| {
+                    let parallel_mode = row.details.contains("parallel_mode=true");
+                    (row.hook, row.in_parallel_mode, parallel_mode)
+                })
+                .collect();
+
+        client.simple_query("DROP FUNCTION fn_par_inner_scan(); DROP TABLE t_par_portal;")?;
+
+        verify_that!(portal_workers, is_empty())?;
+        verify_that!(
+            portal_exec_starts,
+            elements_are![
+                eq(&("ExecutorStart_hook", "parallel_mode=true")),
+                eq(&("ExecutorRun_hook", "count=1 parallel_mode=true")),
+                eq(&("ExecutorRun_hook", "count=0 parallel_mode=true")),
+            ]
+        )?;
+        verify_that!(
+            nested_exec_starts,
+            elements_are![
+                eq(&("ExecutorStart_hook", "false", true)),
+                eq(&("ExecutorStart_hook", "true", true)),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn parallel_worker_restore_guc_state_replays_guc_hooks() -> Result<()> {
+        let filename = "parallel_worker_restore_guc_state_replays_guc_hooks";
+        let mut client = super::setup_test(filename);
+        enable_parallel_regress(&mut client)?;
+        client.simple_query("CREATE TABLE t_par_guc AS SELECT 1 AS id")?;
+        client.simple_query("SET behavior.guc_param = 'worker_replay'")?;
+        super::clear_trace(filename);
+
+        client.simple_query("SELECT count(*) FROM t_par_guc")?;
+        let worker_rows: Vec<(&'static str, &'static str, &'static str, &'static str)> =
+            super::read_trace_rows(filename)
+                .into_iter()
+                .filter(|row| row.worker != "-1")
+                .filter_map(|row| {
+                    let detail = match (row.hook, row.phase) {
+                        ("guc_check_hook", _) | ("guc_assign_hook", _) => row.details,
+                        ("ExecutorStart_hook", "start") => {
+                            let without_qd =
+                                row.details.split_once(' ').map_or(row.details, |(_, r)| r);
+                            without_qd
+                                .split_once(" loc=")
+                                .map_or(without_qd, |(h, _)| h)
+                        }
+                        _ => return None,
+                    };
+                    Some((row.hook, row.phase, row.in_parallel_mode, detail))
+                })
+                .collect();
+
+        client.simple_query("DROP TABLE t_par_guc")?;
+
+        std::cfg_select! {
+            any(feature = "pg13", feature = "pg14", feature = "pg15") => {
+                // PG 13-15 serialize GUCs alphabetically, so behavior.guc_param is restored before
+                // behavior.trace_file; its check/assign hooks run before trace_file is set, and the
+                // worker ExecutorStart_hook confirms the restored value is active.
+                verify_that!(
+                    worker_rows,
+                    elements_are![eq(&(
+                        "ExecutorStart_hook",
+                        "start",
+                        "true",
+                        r#"parallel_mode=false guc_param="worker_replay""#
+                    ))]
+                )
+            }
+            _ => {
+                // PG 16+ serialize GUCs in first-non-default FIFO order, so behavior.trace_file
+                // restores before behavior.guc_param, capturing worker RestoreGUCState hooks.
+                verify_that!(
+                    worker_rows,
+                    elements_are![
+                        eq(&(
+                            "guc_check_hook",
+                            "PGC_S_SESSION",
+                            "false",
+                            r#"value="worker_replay""#
+                        )),
+                        eq(&(
+                            "guc_assign_hook",
+                            "entry",
+                            "false",
+                            r#"value="worker_replay""#
+                        )),
+                        eq(&(
+                            "ExecutorStart_hook",
+                            "start",
+                            "true",
+                            r#"parallel_mode=false guc_param="worker_replay""#
+                        )),
+                    ]
+                )
+            }
+        }
+    }
 }
