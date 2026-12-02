@@ -1592,4 +1592,153 @@ mod tests {
             ]
         )
     }
+
+    #[pgrx::pg_test]
+    fn failed_begin_aborts_with_block_true_then_returns_to_default() -> Result<()> {
+        let filename = "tx_state_failed_begin_aborts_with_block_true_then_returns_to_default";
+        let mut client = super::setup_test(filename);
+        super::clear_trace(filename);
+
+        // `SELECT 1` starts TBLOCK_IMPLICIT_INPROGRESS; then `BEGIN ISOLATION LEVEL SERIALIZABLE`
+        // calls `BeginTransactionBlock()` (moving to TBLOCK_BEGIN, IsTransactionBlock() == true)
+        // before throwing 25001 (ACTIVE_SQL_TRANSACTION). `AbortCurrentTransactionInternal()` fires
+        // `xact_callback(ABORT)` while `IsTransactionBlock()` is still true, then resets to
+        // `TBLOCK_DEFAULT` rather than `TBLOCK_ABORT`.
+        assert_that!(
+            client.simple_query("SELECT 1; BEGIN ISOLATION LEVEL SERIALIZABLE;"),
+            err(predicate(|e: &postgres::Error| {
+                e.code() == Some(&postgres::error::SqlState::ACTIVE_SQL_TRANSACTION)
+            }))
+        );
+        client.check_connection()?;
+        client.simple_query("SELECT 42")?;
+
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                // Batch entry + SELECT 1 (TBLOCK_IMPLICIT_INPROGRESS makes IsTransactionBlock() == true)
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ExecutorStart_hook", "start", "state block")),
+                eq(&("ExecutorStart_hook", "end", "state block")),
+                eq(&("ExecutorRun_hook", "start", "state block")),
+                eq(&("ExecutorRun_hook", "end", "state block")),
+                eq(&("ExecutorFinish_hook", "start", "state block")),
+                eq(&("ExecutorFinish_hook", "end", "state block")),
+                eq(&("ExecutorEnd_hook", "start", "state block")),
+                eq(&("ExecutorEnd_hook", "end", "state block")),
+                // BEGIN enters ProcessUtility_hook in implicit block, calls BeginTransactionBlock(),
+                // and throws 25001 while TBLOCK_BEGIN keeps IsTransactionBlock() == true.
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("xact_callback", "ABORT", "block")),
+                // Next query runs in TBLOCK_DEFAULT (not TBLOCK_ABORT, not explicit block).
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn commit_and_chain_deferred_constraint_failure_does_not_chain() -> Result<()> {
+        let filename = "tx_state_commit_and_chain_deferred_constraint_failure_does_not_chain";
+        let mut client = super::setup_test(filename);
+        client.simple_query(
+            "CREATE TEMP TABLE t_chain_def (id int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED)",
+        )?;
+        client.simple_query("BEGIN; INSERT INTO t_chain_def VALUES (1), (1);")?;
+        super::clear_trace(filename);
+
+        assert_that!(client.simple_query("COMMIT AND CHAIN"), err(anything()));
+        client.check_connection()?;
+        client.simple_query("SELECT 1")?;
+
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                // COMMIT AND CHAIN sets TBLOCK_END and s->chain = true inside ProcessUtility.
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // Deferred constraint check fails inside CommitTransaction() before PRE_COMMIT.
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("xact_callback", "ABORT", "block")),
+                // AbortCurrentTransactionInternal(TBLOCK_END) returns to TBLOCK_DEFAULT without chaining.
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn internal_transaction_utility_commands_commit_inside_process_utility() -> Result<()> {
+        let filename = "tx_state_internal_transaction_utility_commands";
+        let mut client = super::setup_test(filename);
+        client.simple_query("CREATE TABLE t_internal_tx (id int)")?;
+
+        let utility_and_xact = |file: &str| -> Vec<(&'static str, &'static str, &'static str)> {
+            tx_lifecycle(file)
+                .into_iter()
+                .filter(|(hook, _, _)| matches!(*hook, "ProcessUtility_hook" | "xact_callback"))
+                .collect()
+        };
+
+        // 1. VACUUM commits internal transactions before ProcessUtility_hook("end") returns.
+        super::clear_trace(filename);
+        client.simple_query("VACUUM t_internal_tx")?;
+        let vacuum_events = utility_and_xact(filename);
+
+        // 2. VACUUM ANALYZE commits an additional internal transaction for analyze_rel.
+        super::clear_trace(filename);
+        client.simple_query("VACUUM ANALYZE t_internal_tx")?;
+        let vac_analyze_events = utility_and_xact(filename);
+
+        client.simple_query("DROP TABLE t_internal_tx")?;
+
+        verify_that!(
+            vacuum_events,
+            elements_are![
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+                eq(&("ProcessUtility_hook", "end", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+            ]
+        )?;
+        verify_that!(
+            vac_analyze_events,
+            elements_are![
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+                eq(&("ProcessUtility_hook", "end", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+            ]
+        )
+    }
 }
