@@ -42,6 +42,7 @@ struct TraceRow {
     trigger_depth: &'static str,
     proc_exit: &'static str,
     dqs: &'static str,
+    dqs_ptr: &'static str,
     details: &'static str,
 }
 
@@ -58,7 +59,7 @@ fn read_trace_rows(filename: &str) -> Vec<TraceRow> {
     content
         .lines()
         .filter_map(|line| {
-            let mut parts = line.splitn(15, '\t');
+            let mut parts = line.splitn(16, '\t');
             let pid = parts.next()?;
             let _seq = parts.next()?;
             Some(TraceRow {
@@ -75,6 +76,7 @@ fn read_trace_rows(filename: &str) -> Vec<TraceRow> {
                 trigger_depth: parts.next()?,
                 proc_exit: parts.next()?,
                 dqs: parts.next()?,
+                dqs_ptr: parts.next()?,
                 details: parts.next()?,
             })
         })

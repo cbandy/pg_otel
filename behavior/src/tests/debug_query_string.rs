@@ -455,4 +455,96 @@ mod tests {
             ]
         )
     }
+
+    #[pgrx::pg_test]
+    fn dqs_ptr_identity_within_batch_round_trips_and_mid_batch_commit_error() -> Result<()> {
+        let filename = "dqs_ptr_identity_within_batch_round_trips_and_mid_batch_commit_error";
+        let mut client = super::setup_test(filename);
+
+        let dqs_ptr_rows =
+            |file: &str| -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+                super::read_trace_rows(file)
+                    .into_iter()
+                    .filter(|row| {
+                        matches!(
+                            row.hook,
+                            "emit_log_hook"
+                                | "ProcessUtility_hook"
+                                | "ExecutorStart_hook"
+                                | "ExecutorRun_hook"
+                                | "ExecutorFinish_hook"
+                                | "ExecutorEnd_hook"
+                                | "xact_callback"
+                        )
+                    })
+                    .map(|row| (row.hook, row.phase, row.dqs, row.dqs_ptr))
+                    .collect()
+            };
+
+        // Part A: All hooks within a single SimpleQuery batch share one debug_query_string pointer.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN; SELECT 1; SELECT 2; COMMIT;")?;
+        let batch_rows = dqs_ptr_rows(filename);
+        let first_ptr = batch_rows[0].3;
+        assert!(!first_ptr.is_empty());
+        assert!(batch_rows.iter().all(|(_, _, _, ptr)| *ptr == first_ptr));
+
+        // Part B: Consecutive SimpleQuery round-trips inside BEGIN allocate `input_message` from
+        // `MessageContext` (reset every main-loop iteration), reusing the keeper-block buffer
+        // address (`dqs_ptr` is identical across separate round-trips!).
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        client.simple_query("SELECT 1; -- note")?;
+        client.simple_query("SELECT 2; -- note")?;
+        client.simple_query("COMMIT")?;
+        let rt_rows = dqs_ptr_rows(filename);
+        let rt1_ptr = rt_rows
+            .iter()
+            .find(|(hook, phase, dqs, _)| {
+                *hook == "ExecutorStart_hook"
+                    && *phase == "start"
+                    && *dqs == "\"SELECT 1; -- note\""
+            })
+            .expect("round-trip 1 ExecutorStart_hook")
+            .3;
+        let rt2_ptr = rt_rows
+            .iter()
+            .find(|(hook, phase, dqs, _)| {
+                *hook == "ExecutorStart_hook"
+                    && *phase == "start"
+                    && *dqs == "\"SELECT 2; -- note\""
+            })
+            .expect("round-trip 2 ExecutorStart_hook")
+            .3;
+        assert!(!rt1_ptr.is_empty());
+        assert_eq!(rt1_ptr, rt2_ptr);
+
+        // Part C: Mid-batch `COMMIT;` followed by a parse error keeps the same `debug_query_string`
+        // buffer pointer across `xact_callback(COMMIT)` into the error `emit_log_hook`, then
+        // clears `debug_query_string` to NULL before `xact_callback(ABORT)`.
+        client.simple_query("BEGIN")?;
+        super::clear_trace(filename);
+        assert_that!(
+            client.simple_query("/* tp=1 */ COMMIT; SELECT * FROM no_such_table;"),
+            err(anything())
+        );
+        client.check_connection()?;
+
+        let err_rows = dqs_ptr_rows(filename);
+        let expected_sql = "\"/* tp=1 */ COMMIT; SELECT * FROM no_such_table;\"";
+        let commit_err_ptr = err_rows[0].3;
+        assert!(!commit_err_ptr.is_empty());
+        verify_that!(
+            err_rows,
+            elements_are![
+                eq(&("emit_log_hook", "entry", expected_sql, commit_err_ptr)),
+                eq(&("ProcessUtility_hook", "start", expected_sql, commit_err_ptr)),
+                eq(&("ProcessUtility_hook", "end", expected_sql, commit_err_ptr)),
+                eq(&("xact_callback", "PRE_COMMIT", expected_sql, commit_err_ptr)),
+                eq(&("xact_callback", "COMMIT", expected_sql, commit_err_ptr)),
+                eq(&("emit_log_hook", "entry", expected_sql, commit_err_ptr)),
+                eq(&("xact_callback", "ABORT", "", "")),
+            ]
+        )
+    }
 }
