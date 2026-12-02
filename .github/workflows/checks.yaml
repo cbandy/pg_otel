@@ -1,5 +1,11 @@
+# SPDX-License-Identifier: MIT
+#
+# https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
+# $schema: https://json.schemastore.org/github-workflow.json
+
 name: Checks
 
+# Cancel concurrent runs of this workflow on the same PR or branch.
 concurrency:
   cancel-in-progress: true
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}
@@ -19,7 +25,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/install-rust
         with:
           components: rustfmt
 
@@ -45,10 +51,14 @@ jobs:
           - { event: pull_request, runner: ubuntu-26.04-arm, postgresql: 18 }
 
     steps:
+      - id: date
+        run: date -u '+iso-year=%Y%niso-month=%Y-%m%niso-week=%G-W%V' >> "${GITHUB_OUTPUT}"
+
       - uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - id: rust
+        name: Install Rust toolchain
+        uses: ./.github/actions/install-rust
         with:
           components: clippy, llvm-tools-preview
 
@@ -60,17 +70,32 @@ jobs:
         with:
           major-version: ${{ matrix.postgresql }}
 
-      - name: Gather versions
-        id: versions
-        run: |
-          cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "pgrx") | "pgrx=\(.version)"' | tee -a "${GITHUB_OUTPUT}"
-
-      - name: Cache cargo-pgrx
+      - id: cache-cargo
+        name: Cache Cargo build
         uses: actions/cache@v6
-        id: cache-pgrx
         with:
+          key: cargo-${{ matrix.runner }}-${{ steps.rust.outputs.version }}-${{ steps.date.outputs.iso-week }}-${{ hashFiles('**/Cargo.toml') }}
+          path: |
+            Cargo.lock
+            ~/.cargo/git/db/
+            ~/.cargo/registry/cache/
+            ~/.cargo/registry/index/
+            target/debug/.fingerprint/
+            target/debug/build/
+            target/debug/deps/
+
+      - id: versions
+        name: Gather versions
+        run: |
+          [[ -f Cargo.lock ]] || cargo generate-lockfile
+          cargo pkgid --offline pgrx | awk -F@ '{ print "pgrx=" $2 }' | tee -a "${GITHUB_OUTPUT}"
+
+      - id: cache-pgrx
+        name: Cache cargo-pgrx
+        uses: actions/cache@v6
+        with:
+          key: cargo-pgrx-${{ matrix.runner }}-${{ steps.versions.outputs.pgrx }}
           path: ~/.cargo/bin/cargo-pgrx
-          key: cargo-pgrx-${{ runner.arch }}-${{ steps.versions.outputs.pgrx }}
 
       # A cache miss here is rare, but when it happens, matrix jobs race to build in parallel.
       - name: Install cargo-pgrx
@@ -101,6 +126,21 @@ jobs:
             echo '```text'; cargo llvm-cov report; echo '```'
           } >> "${GITHUB_STEP_SUMMARY}"
 
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          fail_ci_if_error: false
+          files: lcov.info
+          flags: pg${{ matrix.postgresql }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+
       - name: Cargo clippy (advisory)
-        run: cargo clippy --workspace --all-targets --no-default-features --features 'pg${{ matrix.postgresql }}'
+        run: cargo clippy --workspace --all-targets --no-default-features --features 'pg${{ matrix.postgresql }},pg_test'
         continue-on-error: true
+
+      - name: Prune artifacts before caching
+        if: steps.cache-cargo.outputs.cache-hit != 'true'
+        run: >
+          rm -rf
+          target/*/.fingerprint/{behavior,pg_otel}-*
+          target/*/deps/{,lib}{behavior,pg_otel}{.,-}*

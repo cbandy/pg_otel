@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: MIT
+#
+# https://docs.github.com/en/actions/tutorials/create-actions/create-a-composite-action
+# $schema: https://json.schemastore.org/github-action.json
+
+name: Install Rust
+description: Install a Rust toolchain and components via rustup
+
+inputs:
+  toolchain:
+    default: stable
+    description: >
+      The Rust toolchain to install: stable, beta, nightly, 1.96, etc.
+
+  components:
+    default: ''
+    description: >
+      List of rustup components to install (e.g., rustfmt, clippy, llvm-tools-preview)
+
+outputs:
+  full-version:
+    value: '${{ steps.install.outputs.full-version }}'
+    description: >
+      The full version string reported by `rustc --version`
+
+  version:
+    value: '${{ steps.install.outputs.parsed-version }}'
+    description: >
+      The semantic version of rustc
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      shell: bash
+      id: install
+      env:
+        COMPONENTS: '${{ inputs.components }}'
+        TOOLCHAIN: '${{ inputs.toolchain }}'
+      run: |
+        args=(--profile minimal --no-self-update)
+
+        # Convert input words to comma-separated.
+        read -r -d '' -a arg <<< "${COMPONENTS//,/ }" ||:
+        (( ${#arg[@]} == 0 )) || args+=(--component "$(IFS=, && printf '%s' "${arg[*]}")")
+
+        rustup toolchain install "${TOOLCHAIN}" "${args[@]}"
+        rustup default "${TOOLCHAIN}"
+
+        version=$(rustc --version) || exit
+        echo "full-version=${version}" >> "${GITHUB_OUTPUT}"
+        awk '{ print "parsed-version=" $2 }' <<< "${version}" >> "${GITHUB_OUTPUT}"
+
+        # GitHub logs render terminal colors
+        echo 'CARGO_TERM_COLOR=always' >> "${GITHUB_ENV}"
