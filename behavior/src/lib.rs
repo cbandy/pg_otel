@@ -40,7 +40,7 @@ pub extern "C-unwind" fn _PG_init() {
             pgrx::guc::GucContext::Userset,
             pgrx::guc::GucFlags::empty(),
             Some(check_guc_param),
-            None,
+            Some(assign_guc_param),
             None,
         );
 
@@ -62,6 +62,19 @@ pub extern "C-unwind" fn _PG_init() {
                 return Err(pgrx::guc::GucCheckError::default().with_detail("rejected by behavior"));
             }
             Ok(())
+        }
+
+        #[pgrx::pg_guc_hook(assign)]
+        fn assign_guc_param(value: Option<ffi::CString>) {
+            let val_str = value
+                .as_deref()
+                .map(|s| s.to_string_lossy())
+                .filter(|s| !s.is_empty());
+            log_event(
+                "guc_assign_hook",
+                "entry",
+                &format!("value={}", format_opt_str(val_str.as_deref())),
+            );
         }
     }
 
@@ -509,7 +522,9 @@ pub extern "C-unwind" fn _PG_init() {
                     } else {
                         unsafe { pg_sys::standard_ProcessUtility(ps, qs, puc, pl, qe, dr, qc) };
                     }
-                    log_event("ProcessUtility_hook", "end", "");
+                    let end_details = guc_string(&GUC_GUC_PARAM)
+                        .map_or_else(String::new, |p| format!("guc_param={p:?}"));
+                    log_event("ProcessUtility_hook", "end", &end_details);
                 }
             }
             any(feature = "pg14", feature = "pg15", feature = "pg16", feature = "pg17", feature = "pg18", feature = "pg19") => {
@@ -551,7 +566,9 @@ pub extern "C-unwind" fn _PG_init() {
                     } else {
                         unsafe { pg_sys::standard_ProcessUtility(ps, qs, ro, puc, pl, qe, dr, qc) };
                     }
-                    log_event("ProcessUtility_hook", "end", "");
+                    let end_details = guc_string(&GUC_GUC_PARAM)
+                        .map_or_else(String::new, |p| format!("guc_param={p:?}"));
+                    log_event("ProcessUtility_hook", "end", &end_details);
                 }
             }
         }

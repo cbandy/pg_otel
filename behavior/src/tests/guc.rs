@@ -15,9 +15,10 @@ mod tests {
             .filter(|row| hooks.contains(&row.hook))
             .filter_map(|row| {
                 let details = match (row.hook, row.phase) {
-                    ("guc_check_hook", _) | ("xact_callback", _) | ("subxact_callback", _) => {
-                        row.details
-                    }
+                    ("guc_check_hook", _)
+                    | ("guc_assign_hook", _)
+                    | ("xact_callback", _)
+                    | ("subxact_callback", _) => row.details,
                     ("ProcessUtility_hook", "start") => row
                         .details
                         .split_once(" loc=")
@@ -434,6 +435,284 @@ mod tests {
                     "COMMIT_SUB",
                     r#"sub_id=3 parent_sub_id=1 guc_param="outer_tx""#
                 )),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn guc_assign_hook_vs_check_hook_across_stack_restoration() -> Result<()> {
+        let filename = "guc_assign_hook_vs_check_hook_across_stack_restoration";
+        let mut client = super::setup_test(filename);
+        client.simple_query(
+            "CREATE FUNCTION fn_guc_proconfig() RETURNS int LANGUAGE sql \
+             SET behavior.guc_param = 'proconfig_val' AS $$ SELECT 1 $$",
+        )?;
+        super::clear_trace(filename);
+
+        // 1. Session SET calls check_hook then assign_hook.
+        client.simple_query("SET behavior.guc_param = 's1'")?;
+
+        // 2. Non-empty -> empty inside savepoint, then ROLLBACK TO SAVEPOINT:
+        //    restoration calls assign_hook ONLY (never check_hook).
+        client.simple_query(
+            "BEGIN; \
+             SET LOCAL behavior.guc_param = 'outer'; \
+             SAVEPOINT s1; \
+             SET LOCAL behavior.guc_param = ''; \
+             ROLLBACK TO SAVEPOINT s1;",
+        )?;
+
+        // 3. Reverse direction (empty -> non-empty -> ROLLBACK TO SAVEPOINT) and COMMIT revert
+        //    of SET LOCAL: both call assign_hook ONLY.
+        client.simple_query(
+            "SAVEPOINT s2; \
+             SET LOCAL behavior.guc_param = 'inner'; \
+             ROLLBACK TO SAVEPOINT s2; \
+             COMMIT;",
+        )?;
+
+        // 4. Error abort inside BEGIN with non-LOCAL SET reverts to 's1' via assign_hook ONLY.
+        client.simple_query("BEGIN; SET behavior.guc_param = 'aborted_set';")?;
+        assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
+        client.check_connection()?;
+        client.simple_query("ROLLBACK")?;
+
+        // 5. RESET and RESET ALL restore reset_val via assign_hook ONLY.
+        client.simple_query("RESET behavior.guc_param")?;
+        client.simple_query("SET behavior.guc_param = 'before_reset_all'; RESET ALL;")?;
+
+        // 6. Routine SET (proconfig / GUC_ACTION_SAVE) checks+assigns on entry, assigns on exit.
+        client.simple_query("SELECT fn_guc_proconfig()")?;
+
+        let events = guc_events(filename, &["guc_check_hook", "guc_assign_hook"]);
+        client.simple_query("DROP FUNCTION fn_guc_proconfig()")?;
+
+        verify_that!(
+            events,
+            elements_are![
+                // SET behavior.guc_param = 's1'
+                eq(&("guc_check_hook", "PGC_S_SESSION", r#"value="s1""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="s1""#)),
+                // SET LOCAL 'outer' -> SET LOCAL '' -> ROLLBACK TO SAVEPOINT s1
+                eq(&("guc_check_hook", "PGC_S_SESSION", r#"value="outer""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="outer""#)),
+                eq(&("guc_check_hook", "PGC_S_SESSION", "value=none")),
+                eq(&("guc_assign_hook", "entry", "value=none")),
+                eq(&("guc_assign_hook", "entry", r#"value="outer""#)),
+                // SET LOCAL 'inner' -> ROLLBACK TO SAVEPOINT s2 -> COMMIT
+                eq(&("guc_check_hook", "PGC_S_SESSION", r#"value="inner""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="inner""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="outer""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="s1""#)),
+                // BEGIN; SET 'aborted_set'; SELECT 1 / 0; ROLLBACK
+                eq(&("guc_check_hook", "PGC_S_SESSION", r#"value="aborted_set""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="aborted_set""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="s1""#)),
+                // RESET -> SET 'before_reset_all' -> RESET ALL
+                eq(&("guc_assign_hook", "entry", "value=none")),
+                eq(&(
+                    "guc_check_hook",
+                    "PGC_S_SESSION",
+                    r#"value="before_reset_all""#
+                )),
+                eq(&("guc_assign_hook", "entry", r#"value="before_reset_all""#)),
+                eq(&("guc_assign_hook", "entry", "value=none")),
+                // fn_guc_proconfig() entry + exit
+                eq(&(
+                    "guc_check_hook",
+                    "PGC_S_SESSION",
+                    r#"value="proconfig_val""#
+                )),
+                eq(&("guc_assign_hook", "entry", r#"value="proconfig_val""#)),
+                eq(&("guc_assign_hook", "entry", "value=none")),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn at_eoxact_guc_resets_after_xact_callback_during_chained_transactions() -> Result<()> {
+        let filename = "at_eoxact_guc_resets_after_xact_callback_during_chained_transactions";
+        let mut client = super::setup_test(filename);
+
+        let chained_events = |file: &str| -> Vec<(&'static str, &'static str, &'static str)> {
+            super::read_trace_rows(file)
+                .into_iter()
+                .filter_map(|row| {
+                    let details = match (row.hook, row.phase) {
+                        ("ProcessUtility_hook", "start") => row
+                            .details
+                            .split_once(" loc=")
+                            .map_or(row.details, |(h, _)| h),
+                        ("ProcessUtility_hook", "end")
+                        | ("xact_callback", _)
+                        | ("guc_assign_hook", _) => row.details,
+                        ("ExecutorStart_hook", "start") => {
+                            let without_qd =
+                                row.details.split_once(' ').map_or(row.details, |(_, r)| r);
+                            without_qd
+                                .split_once(" loc=")
+                                .map_or(without_qd, |(h, _)| h)
+                        }
+                        _ => return None,
+                    };
+                    Some((row.hook, row.phase, details))
+                })
+                .collect()
+        };
+
+        client.simple_query("SET behavior.guc_param = 'session_val'")?;
+
+        // Case 1: COMMIT AND CHAIN fires xact_callback(PRE_COMMIT/COMMIT) BEFORE AtEOXact_GUC
+        // reverts SET LOCAL back to 'session_val'.
+        super::clear_trace(filename);
+        client.simple_query(
+            "BEGIN; SET LOCAL behavior.guc_param = 'local_val'; COMMIT AND CHAIN; SELECT 1; ROLLBACK",
+        )?;
+        verify_that!(
+            chained_events(filename),
+            elements_are![
+                // BEGIN
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=false guc_param="session_val""#
+                )),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="session_val""#)),
+                // SET LOCAL behavior.guc_param = 'local_val'
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=true guc_param="session_val""#
+                )),
+                eq(&("guc_assign_hook", "entry", r#"value="local_val""#)),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="local_val""#)),
+                // COMMIT AND CHAIN -> EndTransactionBlock -> CommitTransaction (xact_callback before AtEOXact_GUC)
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=false guc_param="local_val""#
+                )),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="local_val""#)),
+                eq(&("xact_callback", "PRE_COMMIT", r#"guc_param="local_val""#)),
+                eq(&("xact_callback", "COMMIT", r#"guc_param="local_val""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="session_val""#)),
+                // Chained SELECT 1 sees restored session_val
+                eq(&(
+                    "ExecutorStart_hook",
+                    "start",
+                    r#"parallel_mode=false guc_param="session_val""#
+                )),
+                // ROLLBACK
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=false guc_param="session_val""#
+                )),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="session_val""#)),
+                eq(&("xact_callback", "ABORT", r#"guc_param="session_val""#)),
+            ]
+        )?;
+
+        // Case 2: ROLLBACK AND CHAIN fires xact_callback(ABORT) BEFORE AtEOXact_GUC reverts in-tx SET.
+        super::clear_trace(filename);
+        client.simple_query(
+            "BEGIN; SET behavior.guc_param = 'tx_set'; ROLLBACK AND CHAIN; SELECT 1; ROLLBACK",
+        )?;
+        verify_that!(
+            chained_events(filename),
+            elements_are![
+                // BEGIN
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=false guc_param="session_val""#
+                )),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="session_val""#)),
+                // SET behavior.guc_param = 'tx_set'
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=true guc_param="session_val""#
+                )),
+                eq(&("guc_assign_hook", "entry", r#"value="tx_set""#)),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="tx_set""#)),
+                // ROLLBACK AND CHAIN -> UserAbortTransactionBlock -> AbortTransaction -> AtEOXact_GUC
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=false guc_param="tx_set""#
+                )),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="tx_set""#)),
+                eq(&("xact_callback", "ABORT", r#"guc_param="tx_set""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="session_val""#)),
+                // Chained SELECT 1 sees restored session_val
+                eq(&(
+                    "ExecutorStart_hook",
+                    "start",
+                    r#"parallel_mode=false guc_param="session_val""#
+                )),
+                // ROLLBACK
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=false guc_param="session_val""#
+                )),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="session_val""#)),
+                eq(&("xact_callback", "ABORT", r#"guc_param="session_val""#)),
+            ]
+        )?;
+
+        // Case 3: TBLOCK_ABORT_END chaining — error abort already ran xact_callback(ABORT) + AtEOXact_GUC,
+        // so COMMIT AND CHAIN starts the chained transaction with session_val already restored.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN; SET LOCAL behavior.guc_param = 'local_aborted';")?;
+        assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
+        client.check_connection()?;
+        client.simple_query("COMMIT AND CHAIN")?;
+        client.simple_query("SELECT 1; ROLLBACK")?;
+
+        verify_that!(
+            chained_events(filename),
+            elements_are![
+                // BEGIN
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=false guc_param="session_val""#
+                )),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="session_val""#)),
+                // SET LOCAL behavior.guc_param = 'local_aborted'
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=true guc_param="session_val""#
+                )),
+                eq(&("guc_assign_hook", "entry", r#"value="local_aborted""#)),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="local_aborted""#)),
+                // SELECT 1 / 0 -> AbortTransaction -> AtEOXact_GUC restores session_val
+                eq(&("xact_callback", "ABORT", r#"guc_param="local_aborted""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="session_val""#)),
+                // COMMIT AND CHAIN (TBLOCK_ABORT_END -> CleanupTransaction): no xact_callback or GUC reset
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=false guc_param="session_val""#
+                )),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="session_val""#)),
+                // Chained SELECT 1 sees session_val
+                eq(&(
+                    "ExecutorStart_hook",
+                    "start",
+                    r#"parallel_mode=false guc_param="session_val""#
+                )),
+                // ROLLBACK
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=false guc_param="session_val""#
+                )),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="session_val""#)),
+                eq(&("xact_callback", "ABORT", r#"guc_param="session_val""#)),
             ]
         )
     }
