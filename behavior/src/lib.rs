@@ -253,7 +253,7 @@ pub extern "C-unwind" fn _PG_init() {
                     once: bool,
                 ) {
                     unsafe { assert_query_desc("ExecutorRun_hook", query) };
-                    let details = unsafe { query_desc_offsets(query) };
+                    let details = unsafe { query_desc_offsets_with_count(query, Some(count)) };
                     log_event("ExecutorRun_hook", "start", &details);
                     if let Some(next) = unsafe { HOOK_EXECUTOR_RUN } {
                         unsafe { pg_sys::ffi::pg_guard_ffi_boundary(|| next(query, dir, count, once)) };
@@ -271,7 +271,7 @@ pub extern "C-unwind" fn _PG_init() {
                     count: u64,
                 ) {
                     unsafe { assert_query_desc("ExecutorRun_hook", query) };
-                    let details = unsafe { query_desc_offsets(query) };
+                    let details = unsafe { query_desc_offsets_with_count(query, Some(count)) };
                     log_event("ExecutorRun_hook", "start", &details);
                     if let Some(next) = unsafe { HOOK_EXECUTOR_RUN } {
                         unsafe { pg_sys::ffi::pg_guard_ffi_boundary(|| next(query, dir, count)) };
@@ -717,12 +717,20 @@ unsafe fn assert_query_desc(hook: &str, query: *mut pg_sys::QueryDesc) -> bool {
 }
 
 unsafe fn query_desc_offsets(query: *mut pg_sys::QueryDesc) -> String {
+    unsafe { query_desc_offsets_with_count(query, None) }
+}
+
+unsafe fn query_desc_offsets_with_count(
+    query: *mut pg_sys::QueryDesc,
+    count: Option<u64>,
+) -> String {
     let qd = unsafe { &*query };
     let pstmt = unsafe { &*qd.plannedstmt };
-    let mut parts = vec![
-        format!("qd={query:p}"),
-        format!("parallel_mode={}", pstmt.parallelModeNeeded),
-    ];
+    let mut parts = vec![format!("qd={query:p}")];
+    if let Some(c) = count {
+        parts.push(format!("count={c}"));
+    }
+    parts.push(format!("parallel_mode={}", pstmt.parallelModeNeeded));
     if let Some(param) = guc_string(&GUC_GUC_PARAM) {
         parts.push(format!("guc_param={param:?}"));
     }
@@ -818,6 +826,7 @@ fn log_event(hook_name: &str, phase: &str, details: &str) {
     let tx_sub = unsafe { pg_sys::IsSubTransaction() };
     let tx_subxid = unsafe { pg_sys::GetCurrentSubTransactionId() };
     let worker = unsafe { pg_sys::ParallelWorkerNumber };
+    let in_parallel_mode = unsafe { pg_sys::IsInParallelMode() };
     let trigger_depth = unsafe { pg_sys::pg_trigger_depth(ptr::null_mut()).value() } as i32;
     let dqs = unsafe {
         let ptr = pg_sys::debug_query_string;
@@ -842,7 +851,7 @@ fn log_event(hook_name: &str, phase: &str, details: &str) {
     {
         // Format the line first for an atomic write; `writeln!` does not.
         let line = format!(
-            "{pid}\t{next}\t{hook_name}\t{phase}\t{tx_state}\t{tx_block}\t{tx_aborted}\t{tx_sub}\t{tx_subxid}\t{worker}\t{trigger_depth}\t{dqs}\t{details}\n"
+            "{pid}\t{next}\t{hook_name}\t{phase}\t{tx_state}\t{tx_block}\t{tx_aborted}\t{tx_sub}\t{tx_subxid}\t{worker}\t{in_parallel_mode}\t{trigger_depth}\t{dqs}\t{details}\n"
         );
         if let Ok(n) = file.write(line.as_bytes()) {
             assert_eq!(n, line.len());
