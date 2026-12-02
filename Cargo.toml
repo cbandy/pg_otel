@@ -13,7 +13,7 @@ license = "MIT"
 [workspace.dependencies]
 atoi = "3.1"
 eyre = "0.6.12"
-googletest = "*"
+googletest = "0.14"
 opentelemetry-proto = { version = "0.32.0", default-features = false }
 pgrx = "0.19.3"
 pgrx-tests = "0.19.3"

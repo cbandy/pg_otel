@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+#
 # https://docs.github.com/en/actions/tutorials/create-actions/create-a-composite-action
 # $schema: https://json.schemastore.org/github-action.json
 
