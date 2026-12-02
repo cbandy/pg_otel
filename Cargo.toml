@@ -26,6 +26,9 @@ url = "2.5"
 [profile.dev]
 panic = "unwind"
 
+[profile.dev.package."*"]
+debug = false  # faster and smaller dependency builds
+
 [profile.release]
 opt-level = 3
 lto = "fat"

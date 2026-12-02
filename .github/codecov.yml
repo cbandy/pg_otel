@@ -1,0 +1,14 @@
+# https://docs.codecov.com/docs/codecov-yaml
+# $schema: https://json.schemastore.org/codecov.json
+
+comment:
+  hide_project_coverage: true
+  layout: condensed_header, diff, components
+
+component_management:
+  individual_components:
+    - component_id: behavior
+      paths: ['behavior/**']
+
+    - component_id: pg_otel
+      paths: ['pg_otel/**']

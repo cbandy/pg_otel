@@ -1,3 +1,6 @@
+!/.agents/
+!/.github/
+
 *.bc
 *.o
 *.so
