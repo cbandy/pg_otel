@@ -12,6 +12,7 @@ mod fmgr;
 mod guc;
 mod parallel;
 mod prepared;
+mod shutdown;
 mod statement_offsets;
 mod transaction_state;
 mod transactions;
@@ -39,6 +40,7 @@ struct TraceRow {
     worker: &'static str,
     in_parallel_mode: &'static str,
     trigger_depth: &'static str,
+    proc_exit: &'static str,
     dqs: &'static str,
     details: &'static str,
 }
@@ -56,7 +58,7 @@ fn read_trace_rows(filename: &str) -> Vec<TraceRow> {
     content
         .lines()
         .filter_map(|line| {
-            let mut parts = line.splitn(14, '\t');
+            let mut parts = line.splitn(15, '\t');
             let pid = parts.next()?;
             let _seq = parts.next()?;
             Some(TraceRow {
@@ -71,6 +73,7 @@ fn read_trace_rows(filename: &str) -> Vec<TraceRow> {
                 worker: parts.next()?,
                 in_parallel_mode: parts.next()?,
                 trigger_depth: parts.next()?,
+                proc_exit: parts.next()?,
                 dqs: parts.next()?,
                 details: parts.next()?,
             })

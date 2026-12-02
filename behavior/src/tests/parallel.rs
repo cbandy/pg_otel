@@ -177,6 +177,8 @@ mod tests {
             ("ExecutorEnd_hook", "end"),
             ("xact_callback", "PARALLEL_PRE_COMMIT"),
             ("xact_callback", "PARALLEL_COMMIT"),
+            ("before_shmem_exit", "entry"),
+            ("on_shmem_exit", "entry"),
         ]);
 
         verify_that!(worker_events, container_eq(expected_worker))
@@ -234,7 +236,9 @@ mod tests {
             ("ExecutorStart_hook", "end"),
             ("ExecutorRun_hook", "start"),
             ("emit_log_hook", "entry"), // ERROR: division by zero in worker
+            ("before_shmem_exit", "entry"),
             ("xact_callback", "PARALLEL_ABORT"),
+            ("on_shmem_exit", "entry"),
         ]);
 
         verify_that!(worker_events, container_eq(expected_worker))
