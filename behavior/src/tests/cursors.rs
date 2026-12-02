@@ -2041,4 +2041,256 @@ mod tests {
             ]
         )
     }
+
+    #[pgrx::pg_test]
+    fn open_cursor_across_procedure_spi_commit_and_rollback() -> Result<()> {
+        let filename = "open_cursor_across_procedure_spi_commit_and_rollback";
+        let mut client = super::setup_test(filename);
+        client.simple_query(
+            "CREATE TABLE t_proc_cur (id int); \
+             INSERT INTO t_proc_cur VALUES (1), (2), (3); \
+             CREATE TABLE t_proc_cur_pk (id int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED);",
+        )?;
+
+        // Case 1: SPI_rollback with an open cursor inside DO aborts and closes the portal
+        // without running ExecutorEnd_hook for the cursor, while DO itself completes.
+        super::clear_trace(filename);
+        client.simple_query(
+            "DO $$ DECLARE c REFCURSOR; r int; BEGIN \
+             OPEN c FOR SELECT id FROM t_proc_cur; \
+             FETCH c INTO r; \
+             ROLLBACK; \
+             END $$;",
+        )?;
+        let rollback_events = cursor_lifecycle(filename);
+        let qd_rb = rollback_events
+            .iter()
+            .find_map(|e| match e {
+                CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    qd,
+                    ..
+                } => Some(*qd),
+                _ => None,
+            })
+            .expect("expected cursor ExecutorStart_hook in Case 1");
+
+        // Case 2: SPI_commit with an open non-holdable cursor inside DO.
+        super::clear_trace(filename);
+        client.simple_query(
+            "DO $$ DECLARE c REFCURSOR; r int; BEGIN \
+             OPEN c FOR SELECT id FROM t_proc_cur; \
+             FETCH c INTO r; \
+             COMMIT; \
+             END $$;",
+        )?;
+        let commit_events = cursor_lifecycle(filename);
+        let qd_commit = commit_events
+            .iter()
+            .find_map(|e| match e {
+                CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    qd,
+                    ..
+                } => Some(*qd),
+                _ => None,
+            })
+            .expect("expected cursor ExecutorStart_hook in Case 2");
+
+        // Case 3: Failed SPI_commit (deferred PK violation) with an open cursor inside DO.
+        super::clear_trace(filename);
+        assert_that!(
+            client.simple_query(
+                "DO $$ DECLARE c REFCURSOR; r int; BEGIN \
+                 INSERT INTO t_proc_cur_pk VALUES (1), (1); \
+                 OPEN c FOR SELECT id FROM t_proc_cur; \
+                 FETCH c INTO r; \
+                 COMMIT; \
+                 END $$;",
+            ),
+            err(anything())
+        );
+        client.check_connection()?;
+        let failed_commit_events = cursor_lifecycle(filename);
+
+        client.simple_query("DROP TABLE t_proc_cur_pk, t_proc_cur")?;
+
+        verify_that!(
+            rollback_events,
+            elements_are![
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_rb,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_rb,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd_rb,
+                }),
+                eq(&CursorLifecycleEvent::Xact { phase: "ABORT" }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::Xact {
+                    phase: "PRE_COMMIT",
+                }),
+                eq(&CursorLifecycleEvent::Xact { phase: "COMMIT" }),
+            ]
+        )?;
+
+        verify_that!(
+            commit_events,
+            elements_are![
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_commit,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_commit,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd_commit,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorFinish_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_commit,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorFinish_hook",
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd_commit,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorEnd_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_commit,
+                }),
+                eq(&CursorLifecycleEvent::Xact {
+                    phase: "PRE_COMMIT",
+                }),
+                eq(&CursorLifecycleEvent::Xact { phase: "COMMIT" }),
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "end",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::Xact {
+                    phase: "PRE_COMMIT",
+                }),
+                eq(&CursorLifecycleEvent::Xact { phase: "COMMIT" }),
+            ]
+        )?;
+
+        let exec_starts: Vec<&'static str> = failed_commit_events
+            .iter()
+            .filter_map(|e| match e {
+                CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    qd,
+                    ..
+                } => Some(*qd),
+                _ => None,
+            })
+            .collect();
+        verify_that!(exec_starts, len(eq(2)))?;
+        let qd_ins = exec_starts[0];
+        let qd_fail_cur = exec_starts[1];
+
+        verify_that!(
+            failed_commit_events,
+            elements_are![
+                eq(&CursorLifecycleEvent::ProcessUtility {
+                    phase: "start",
+                    subxid: 1,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_ins,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_ins,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd_ins,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorFinish_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_ins,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorFinish_hook",
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd_ins,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorEnd_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_ins,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorStart_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_fail_cur,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "start",
+                    subxid: 1,
+                    qd: qd_fail_cur,
+                }),
+                eq(&CursorLifecycleEvent::Executor {
+                    hook: "ExecutorRun_hook",
+                    phase: "end",
+                    subxid: 1,
+                    qd: qd_fail_cur,
+                }),
+                // _SPI_commit() PG_CATCH aborts the failed xact (#1), starts a new xact, and
+                // ReThrowError() unwinds DO so PostgresMain aborts the restarted xact (#2).
+                eq(&CursorLifecycleEvent::Xact { phase: "ABORT" }),
+                eq(&CursorLifecycleEvent::Xact { phase: "ABORT" }),
+            ]
+        )
+    }
 }
