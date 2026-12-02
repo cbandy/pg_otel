@@ -1605,4 +1605,110 @@ mod tests {
             }
         }
     }
+
+    /// Verifies trailing line comments and trailing empty semicolons (`;;`), which leave non-empty
+    /// tails after `stmt_location + stmt_len` without forming an implicit transaction block.
+    #[pgrx::pg_test]
+    fn trailing_line_comment_and_empty_semicolons() -> Result<()> {
+        let filename = "trailing_line_comment_and_empty_semicolons";
+        let mut client = super::setup_test(filename);
+
+        super::clear_trace(filename);
+        client.simple_query("SELECT 1; -- note")?;
+        verify_that!(
+            pipeline_starts(filename),
+            elements_are![
+                eq(&"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; -- note\""),
+                eq(&"planner_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; -- note\""),
+                eq(&"ExecutorStart_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; -- note\""),
+            ]
+        )?;
+
+        super::clear_trace(filename);
+        client.simple_query("SELECT 1;;")?;
+        verify_that!(
+            pipeline_starts(filename),
+            elements_are![
+                eq(&"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1;;\""),
+                eq(&"planner_hook\tstart\tloc=0 len=8 sql=\"SELECT 1;;\""),
+                eq(&"ExecutorStart_hook\tstart\tloc=0 len=8 sql=\"SELECT 1;;\""),
+            ]
+        )?;
+        let exec_tx_blocks: Vec<&'static str> = super::read_trace_rows(filename)
+            .into_iter()
+            .filter(|row| row.hook == "ExecutorStart_hook" && row.phase == "start")
+            .map(|row| row.tx_block)
+            .collect();
+        verify_that!(exec_tx_blocks, elements_are![eq(&"false")])
+    }
+
+    /// Verifies statement offsets when a leading SQL comment precedes a constant-folding planning
+    /// error (`1 / 0`), which fails inside `planner_hook` before `ExecutorStart_hook` runs.
+    #[pgrx::pg_test]
+    fn leading_comment_before_constant_folding_planning_error() -> Result<()> {
+        let filename = "leading_comment_before_constant_folding_planning_error";
+        let mut client = super::setup_test(filename);
+        super::clear_trace(filename);
+
+        assert_that!(
+            client.simple_query("/* tp=1 */ SELECT 1 / 0;"),
+            err(anything())
+        );
+        client.check_connection()?;
+
+        let events: Vec<(&'static str, &'static str, &'static str)> =
+            super::read_trace_rows(filename)
+                .into_iter()
+                .map(|row| {
+                    let detail = match (row.hook, row.phase) {
+                        ("post_parse_analyze_hook" | "planner_hook", "start") => row
+                            .details
+                            .find("loc=")
+                            .map_or(row.details, |i| &row.details[i..]),
+                        ("emit_log_hook", _) => row
+                            .details
+                            .split_once("sqlstate=")
+                            .and_then(|(_, rest)| rest.split_once(' '))
+                            .map_or("", |(s, _)| s),
+                        _ => "",
+                    };
+                    (row.hook, row.phase, detail)
+                })
+                .collect();
+
+        std::cfg_select! {
+            any(
+                feature = "pg13",
+                feature = "pg14",
+                feature = "pg15",
+                feature = "pg16",
+                feature = "pg17",
+            ) => {
+                verify_that!(
+                    events,
+                    elements_are![
+                        eq(&("emit_log_hook", "entry", "00000")),
+                        eq(&("post_parse_analyze_hook", "start", "loc=0 len=23 sql=\"/* tp=1 */ SELECT 1 / 0;\"")),
+                        eq(&("post_parse_analyze_hook", "end", "")),
+                        eq(&("planner_hook", "start", "loc=0 len=23 sql=\"/* tp=1 */ SELECT 1 / 0;\"")),
+                        eq(&("emit_log_hook", "entry", "22012")),
+                        eq(&("xact_callback", "ABORT", "")),
+                    ]
+                )
+            }
+            _ => {
+                verify_that!(
+                    events,
+                    elements_are![
+                        eq(&("emit_log_hook", "entry", "00000")),
+                        eq(&("post_parse_analyze_hook", "start", "loc=11 len=12 sql=\"/* tp=1 */ SELECT 1 / 0;\"")),
+                        eq(&("post_parse_analyze_hook", "end", "")),
+                        eq(&("planner_hook", "start", "loc=11 len=12 sql=\"/* tp=1 */ SELECT 1 / 0;\"")),
+                        eq(&("emit_log_hook", "entry", "22012")),
+                        eq(&("xact_callback", "ABORT", "")),
+                    ]
+                )
+            }
+        }
+    }
 }

@@ -855,12 +855,15 @@ fn log_event(hook_name: &str, phase: &str, details: &str) {
     let in_parallel_mode = unsafe { pg_sys::IsInParallelMode() };
     let trigger_depth = unsafe { pg_sys::pg_trigger_depth(ptr::null_mut()).value() } as i32;
     let proc_exit = unsafe { pg_sys::proc_exit_inprogress };
-    let dqs = unsafe {
+    let (dqs, dqs_ptr) = unsafe {
         let ptr = pg_sys::debug_query_string;
         if ptr.is_null() {
-            String::new()
+            (String::new(), String::new())
         } else {
-            format!("{:?}", ffi::CStr::from_ptr(ptr).to_string_lossy().as_ref())
+            (
+                format!("{:?}", ffi::CStr::from_ptr(ptr).to_string_lossy().as_ref()),
+                format!("{ptr:p}"),
+            )
         }
     };
     let filename = GUC_TRACE_FILE
@@ -878,7 +881,7 @@ fn log_event(hook_name: &str, phase: &str, details: &str) {
     {
         // Format the line first for an atomic write; `writeln!` does not.
         let line = format!(
-            "{pid}\t{next}\t{hook_name}\t{phase}\t{tx_state}\t{tx_block}\t{tx_aborted}\t{tx_sub}\t{tx_subxid}\t{worker}\t{in_parallel_mode}\t{trigger_depth}\t{proc_exit}\t{dqs}\t{details}\n"
+            "{pid}\t{next}\t{hook_name}\t{phase}\t{tx_state}\t{tx_block}\t{tx_aborted}\t{tx_sub}\t{tx_subxid}\t{worker}\t{in_parallel_mode}\t{trigger_depth}\t{proc_exit}\t{dqs}\t{dqs_ptr}\t{details}\n"
         );
         if let Ok(n) = file.write(line.as_bytes()) {
             assert_eq!(n, line.len());
