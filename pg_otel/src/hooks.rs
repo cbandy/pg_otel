@@ -65,42 +65,31 @@ pub fn install() {
     /// This is called by Postgres via C FFI and must have the `#[pgrx::pg_guard]` attribute.
     #[pgrx::pg_guard]
     unsafe extern "C-unwind" fn emit_log_hook(edata: *mut pg_sys::ErrorData) {
-        let call_remaining_hooks = || unsafe {
+        let is_worker = unsafe { !pg_sys::MyBgworkerEntry.is_null() };
+        let is_exporter = is_worker && BackgroundWorker::get_extra() == "E";
+        let export_logs = !is_exporter && !edata.is_null() && crate::config::export_logs();
+
+        let event = (!is_exporter)
+            .then(|| crate::execution::emit_log(edata))
+            .flatten();
+        let now = (export_logs || event.is_some()).then(time::SystemTime::now);
+        if let (Some(now), Some(event)) = (now, event) {
+            crate::tracing::record(now, event);
+        }
+
+        unsafe {
             if let Some(next) = HOOK_EMIT_LOG {
                 pg_sys::ffi::pg_guard_ffi_boundary(|| next(edata));
             }
-        };
-
-        let is_worker = unsafe { !pg_sys::MyBgworkerEntry.is_null() };
-        let is_exporter = is_worker && BackgroundWorker::get_extra() == "E";
-
-        if is_exporter {
-            call_remaining_hooks();
-            return;
         }
 
-        if crate::config::export_traces()
-            && let Some(record) = unsafe { edata.as_ref() }
+        // Borrow edata after chained hooks so we observe any `output_to_server = false` mutation.
+        if export_logs
+            && let Some(now) = now
+            && let Err(error) = crate::logging::record(now, unsafe { &*edata })
         {
-            crate::tracing::emit_log(record);
+            eprintln!("{PG_OTEL_LIBRARY}: unable to move log internally: {error}");
         }
-
-        if crate::config::export_logs() {
-            // Get the current time before calling other hooks.
-            let now = time::SystemTime::now();
-
-            // Call other hooks so they can manipulate edata before we record it.
-            call_remaining_hooks();
-
-            if let Some(record) = unsafe { edata.as_ref() }
-                && let Err(error) = crate::logging::emit_log(now, record)
-            {
-                eprintln!("{PG_OTEL_LIBRARY}: unable to move log internally: {error}");
-            }
-            return;
-        }
-
-        call_remaining_hooks();
     }
 
     static mut HOOK_PROCESS_UTILITY: pg_sys::ProcessUtility_hook_type = None;
@@ -126,26 +115,24 @@ pub fn install() {
         dr: *mut pg_sys::DestReceiver,
         qc: *mut pg_sys::QueryCompletion,
     ) {
-        let call_remaining_hooks = || unsafe {
+        let (call, event) = crate::execution::utility_enter(ps, qs);
+        if let Some(event) = event {
+            crate::tracing::record(time::SystemTime::now(), event);
+        }
+
+        unsafe {
             if let Some(next) = HOOK_PROCESS_UTILITY {
                 pg_sys::ffi::pg_guard_ffi_boundary(|| next(ps, qs, ro, pc, pl, qe, dr, qc));
             } else {
                 pg_sys::standard_ProcessUtility(ps, qs, ro, pc, pl, qe, dr, qc);
             }
-        };
+        }
 
-        if (crate::config::export_traces() || crate::config::export_logs())
-            && let Some(pstmt) = unsafe { ps.as_ref() }
-            && let Some(tree) = unsafe { pstmt.utilityStmt.as_ref() }
-        {
-            // This pointer is always populated, but it might not decode as UTF-8.
-            let sql = (!qs.is_null())
-                .then(|| unsafe { ffi::CStr::from_ptr(qs).to_str().ok() })
-                .flatten();
-
-            crate::tracing::process_utility(pstmt, tree, sql, call_remaining_hooks);
-        } else {
-            call_remaining_hooks();
+        // NOTE: An error during the above hooks jumps to the Postgres error handler and unwinds the
+        // stack as a Rust panic. That is, this function stops executing, and does not make the
+        // calls below. Transaction callbacks must cleanup anything produced above.
+        if let Some(event) = call.leave(qs) {
+            crate::tracing::record(time::SystemTime::now(), event);
         }
     }
 
@@ -160,16 +147,25 @@ pub fn install() {
     #[pgrx::pg_guard]
     unsafe extern "C-unwind" fn subxact_callback(
         event: pg_sys::SubXactEvent::Type,
-        _my_sub_id: pg_sys::SubTransactionId,
-        _parent_sub_id: pg_sys::SubTransactionId,
+        my_sub_id: pg_sys::SubTransactionId,
+        parent_sub_id: pg_sys::SubTransactionId,
         _arg: pgrx::void_mut_ptr,
     ) {
         use pg_sys::SubXactEvent::*;
 
         // NOTE: This does NOT check `export_traces` because these functions clean up anything
         // created by the start hooks.
-        if event == SUBXACT_EVENT_ABORT_SUB {
-            crate::tracing::subtransaction_abort();
+        match event {
+            SUBXACT_EVENT_ABORT_SUB => {
+                crate::tracing::record(
+                    time::SystemTime::now(),
+                    crate::execution::subtransaction_abort(my_sub_id),
+                );
+            }
+            SUBXACT_EVENT_COMMIT_SUB => {
+                crate::execution::subtransaction_commit(my_sub_id, parent_sub_id);
+            }
+            _ => (),
         }
     }
 
@@ -188,8 +184,16 @@ pub fn install() {
         // NOTE: This does NOT check `export_traces` because these functions clean up anything
         // created by the start hooks.
         match event {
-            XACT_EVENT_ABORT | XACT_EVENT_PARALLEL_ABORT => crate::tracing::transaction_abort(),
-            XACT_EVENT_COMMIT => crate::tracing::transaction_commit(),
+            XACT_EVENT_ABORT | XACT_EVENT_PARALLEL_ABORT => {
+                if let Some(event) = crate::execution::transaction_abort() {
+                    crate::tracing::record(time::SystemTime::now(), event);
+                }
+            }
+            XACT_EVENT_COMMIT | XACT_EVENT_PREPARE => {
+                if let Some(event) = crate::execution::transaction_commit() {
+                    crate::tracing::record(time::SystemTime::now(), event);
+                }
+            }
             _ => (),
         }
     }
@@ -200,23 +204,16 @@ pub fn install() {
         pg_sys::ExecutorStart_hook = Some(executor_start_hook);
     }
 
-    /// Intercepts query executor start in PostgreSQL. This calls our tracing module first.
+    /// Intercepts query executor start in PostgreSQL.
     ///
     /// # Safety
     ///
     /// This is called by Postgres via C FFI and must have the `#[pgrx::pg_guard]` attribute.
     #[pgrx::pg_guard]
     unsafe extern "C-unwind" fn executor_start_hook(qd: *mut pg_sys::QueryDesc, ef: i32) {
-        if (crate::config::export_traces() || crate::config::export_logs())
-            && let Some(query) = unsafe { qd.as_ref() }
-            && let Some(pstmt) = unsafe { query.plannedstmt.as_ref() }
-        {
-            // This pointer is always populated, but it might not decode as UTF-8.
-            let sql = (!query.sourceText.is_null())
-                .then(|| unsafe { ffi::CStr::from_ptr(query.sourceText).to_str().ok() })
-                .flatten();
-
-            crate::tracing::executor_start(pstmt, sql);
+        let (call, event) = crate::execution::executor_start_enter(qd);
+        if let Some(event) = event {
+            crate::tracing::record(time::SystemTime::now(), event);
         }
 
         if let Some(next) = unsafe { HOOK_EXECUTOR_START } {
@@ -224,6 +221,93 @@ pub fn install() {
         } else {
             unsafe { pg_sys::standard_ExecutorStart(qd, ef) };
         }
+
+        call.leave();
+    }
+
+    static mut HOOK_EXECUTOR_RUN: pg_sys::ExecutorRun_hook_type = None;
+    unsafe {
+        HOOK_EXECUTOR_RUN = pg_sys::ExecutorRun_hook;
+        pg_sys::ExecutorRun_hook = Some(executor_run_hook);
+    }
+
+    std::cfg_select! {
+        any(feature = "pg15", feature = "pg16", feature = "pg17") => {
+            /// Intercepts query executor run in PostgreSQL.
+            ///
+            /// # Safety
+            ///
+            /// This is called by Postgres via C FFI and must have the `#[pgrx::pg_guard]` attribute.
+            #[pgrx::pg_guard]
+            unsafe extern "C-unwind" fn executor_run_hook(
+                qd: *mut pg_sys::QueryDesc,
+                direction: pg_sys::ScanDirection::Type,
+                count: u64,
+                execute_once: bool,
+            ) {
+                let call = crate::execution::executor_run_enter(qd, count);
+
+                unsafe {
+                    if let Some(next) = HOOK_EXECUTOR_RUN {
+                        pg_sys::ffi::pg_guard_ffi_boundary(|| next(qd, direction, count, execute_once));
+                    } else {
+                        pg_sys::standard_ExecutorRun(qd, direction, count, execute_once);
+                    }
+                }
+
+                call.leave();
+            }
+        }
+        _ => {
+            /// Intercepts query executor run in PostgreSQL.
+            ///
+            /// # Safety
+            ///
+            /// This is called by Postgres via C FFI and must have the `#[pgrx::pg_guard]` attribute.
+            #[pgrx::pg_guard]
+            unsafe extern "C-unwind" fn executor_run_hook(
+                qd: *mut pg_sys::QueryDesc,
+                direction: pg_sys::ScanDirection::Type,
+                count: u64,
+            ) {
+                let call = crate::execution::executor_run_enter(qd, count);
+
+                unsafe {
+                    if let Some(next) = HOOK_EXECUTOR_RUN {
+                        pg_sys::ffi::pg_guard_ffi_boundary(|| next(qd, direction, count));
+                    } else {
+                        pg_sys::standard_ExecutorRun(qd, direction, count);
+                    }
+                }
+
+                call.leave();
+            }
+        }
+    }
+
+    static mut HOOK_EXECUTOR_FINISH: pg_sys::ExecutorFinish_hook_type = None;
+    unsafe {
+        HOOK_EXECUTOR_FINISH = pg_sys::ExecutorFinish_hook;
+        pg_sys::ExecutorFinish_hook = Some(executor_finish_hook);
+    }
+
+    /// Intercepts query executor finish in PostgreSQL so `AFTER` triggers run under the enclosing
+    /// statement call frame.
+    ///
+    /// # Safety
+    ///
+    /// This is called by Postgres via C FFI and must have the `#[pgrx::pg_guard]` attribute.
+    #[pgrx::pg_guard]
+    unsafe extern "C-unwind" fn executor_finish_hook(qd: *mut pg_sys::QueryDesc) {
+        let call = crate::execution::executor_finish_enter(qd);
+
+        if let Some(next) = unsafe { HOOK_EXECUTOR_FINISH } {
+            unsafe { pg_sys::ffi::pg_guard_ffi_boundary(|| next(qd)) };
+        } else {
+            unsafe { pg_sys::standard_ExecutorFinish(qd) };
+        }
+
+        call.leave();
     }
 
     static mut HOOK_EXECUTOR_END: pg_sys::ExecutorEnd_hook_type = None;
@@ -232,29 +316,68 @@ pub fn install() {
         pg_sys::ExecutorEnd_hook = Some(executor_end_hook);
     }
 
-    /// Intercepts query executor end in PostgreSQL. This calls our tracing module last.
+    /// Intercepts query executor end in PostgreSQL.
     ///
     /// # Safety
     ///
     /// This is called by Postgres via C FFI and must have the `#[pgrx::pg_guard]` attribute.
     #[pgrx::pg_guard]
     unsafe extern "C-unwind" fn executor_end_hook(qd: *mut pg_sys::QueryDesc) {
-        if let Some(next) = unsafe { HOOK_EXECUTOR_END } {
-            unsafe { pg_sys::ffi::pg_guard_ffi_boundary(|| next(qd)) };
-        } else {
-            unsafe { pg_sys::standard_ExecutorEnd(qd) };
+        let call = crate::execution::executor_end_enter(qd);
+
+        unsafe {
+            if let Some(next) = HOOK_EXECUTOR_END {
+                pg_sys::ffi::pg_guard_ffi_boundary(|| next(qd));
+            } else {
+                pg_sys::standard_ExecutorEnd(qd);
+            }
         }
 
-        if (crate::config::export_traces() || crate::config::export_logs())
-            && let Some(query) = unsafe { qd.as_ref() }
-            && let Some(pstmt) = unsafe { query.plannedstmt.as_ref() }
-        {
-            // This pointer is always populated, but it might not decode as UTF-8.
-            let sql = (!query.sourceText.is_null())
-                .then(|| unsafe { ffi::CStr::from_ptr(query.sourceText).to_str().ok() })
-                .flatten();
+        if let Some(event) = call.leave(qd) {
+            crate::tracing::record(time::SystemTime::now(), event);
+        }
+    }
 
-            crate::tracing::executor_end(pstmt, sql);
+    static mut HOOK_FMGR: pg_sys::fmgr_hook_type = None;
+    unsafe {
+        HOOK_FMGR = pg_sys::fmgr_hook;
+        pg_sys::fmgr_hook = Some(fmgr_hook);
+    }
+
+    /// Intercepts function manager entry, exit, and error unwinds for routines executed via
+    /// `fmgr_security_definer` (such as routines with per-function `SET` GUC parameters).
+    ///
+    /// # Safety
+    ///
+    /// This is called by Postgres via C FFI and must have the `#[pgrx::pg_guard]` attribute.
+    #[pgrx::pg_guard]
+    unsafe extern "C-unwind" fn fmgr_hook(
+        event: pg_sys::FmgrHookEventType::Type,
+        flinfo: *mut pg_sys::FmgrInfo,
+        arg: *mut pg_sys::Datum,
+    ) {
+        match event {
+            pg_sys::FmgrHookEventType::FHET_START => {
+                crate::execution::routine_start(flinfo);
+                unsafe {
+                    if let Some(next) = HOOK_FMGR {
+                        pg_sys::ffi::pg_guard_ffi_boundary(|| next(event, flinfo, arg));
+                    }
+                }
+            }
+            pg_sys::FmgrHookEventType::FHET_END | pg_sys::FmgrHookEventType::FHET_ABORT => {
+                unsafe {
+                    if let Some(next) = HOOK_FMGR {
+                        pg_sys::ffi::pg_guard_ffi_boundary(|| next(event, flinfo, arg));
+                    }
+                }
+                crate::execution::routine_end(flinfo);
+            }
+            _ => unsafe {
+                if let Some(next) = HOOK_FMGR {
+                    pg_sys::ffi::pg_guard_ffi_boundary(|| next(event, flinfo, arg));
+                }
+            },
         }
     }
 }

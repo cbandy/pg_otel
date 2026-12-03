@@ -49,12 +49,20 @@ Chosen options: **Option A1 (4-Hook Minimal Foundation)** and **Option B2 (Dual-
 3. **`ExecutorEnd_hook`**: Exit boundary for top-level DML query pipelines.
 4. **`xact_callback`** (`XACT_EVENT_ABORT` / `XACT_EVENT_PARALLEL_ABORT`): Safety net to mark active spans with `StatusCode::Error`, export remaining active spans, and reset thread-local `execution_depth` to `0`.
 
+> [!NOTE]
+> **2026-11-28**:
+> Subsequent work expanded this hook set to include `emit_log_hook` (error capture), `ExecutorRun_hook` and `ExecutorFinish_hook` (executor call tracking), `xact_callback(COMMIT / PREPARE)` (transaction span completion), `subxact_callback(ABORT_SUB / COMMIT_SUB)` (savepoint unwinds), and `fmgr_hook` (budget scoping).
+
 ### 2. Re-Entrancy
 
 - A thread-local cell `execution_depth: Cell<usize>` tracks execution nesting depth.
 - **Top-Level Span Entry (`depth == 0`)**: Initiated only when `execution_depth == 0` during `ProcessUtility_hook` or `ExecutorStart_hook` (in non-worker backends).
 - **Sub-Operation Guard (`depth > 0`)**: Calls while `execution_depth > 0` are tracked as child execution steps.
 - **Top-Level Span Exit (`depth == 0`)**: Decrements `execution_depth`. When returning to `0`, the active top-level statement span is finalized and dispatched to the exporter queue.
+
+> [!NOTE]
+> **2026-11-28**:
+> Execution state later moved into the `execution` module with statement IDs separating live non-LIFO statements and executors from the strictly LIFO active backend call stack.
 
 ### 3. Dual-Purpose GUC Interface
 
@@ -101,3 +109,6 @@ Exposing the current context so that outbound calls (FDWs, extensions) can propa
 2. **Automatic Inheritance**: PostgreSQL's native `SerializeGUCState()` / `RestoreGUCState()` carries these GUC into spawned parallel worker processes.
 3. **Worker Execution**: Workers inspect `IsParallelWorker() == true` in `ExecutorStart_hook`, read those GUC, and emit worker child spans under the leader's active span.
 
+> [!NOTE]
+> **2026-11-28**:
+> Leader GUC propagation (`set_trace_context` / `clear_trace_context`) later moved from `ExecutorStart`/`ExecutorEnd` into `ExecutorRun_hook` so it is populated strictly around parallel leader execution.
