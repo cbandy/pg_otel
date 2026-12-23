@@ -60,7 +60,7 @@ jobs:
         name: Install Rust toolchain
         uses: ./.github/actions/install-rust
         with:
-          components: clippy, llvm-tools-preview
+          components: clippy, llvm-tools
 
       - name: Install cargo-llvm-cov
         uses: ./.github/actions/install-cargo-llvm-cov
@@ -70,6 +70,7 @@ jobs:
         with:
           major-version: ${{ matrix.postgresql }}
 
+      # Use `gh cache delete --all` to clear a corrupted cache.
       - id: cache-cargo
         name: Cache Cargo build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -80,6 +81,7 @@ jobs:
             ~/.cargo/git/db/
             ~/.cargo/registry/cache/
             ~/.cargo/registry/index/
+            target/CACHEDIR.TAG
             target/debug/.fingerprint/
             target/debug/build/
             target/debug/deps/
