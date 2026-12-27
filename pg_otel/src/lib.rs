@@ -18,10 +18,10 @@ const PG_OTEL_LIBRARY: &str = env!("CARGO_PKG_NAME");
 const PG_OTEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 pgrx::pg_module_magic!(name, version);
 
-#[must_use]
-fn assert_postmaster_startup() -> bool {
-    // This panics when called from a thread other than the main one.
-    pg_sys::thread_check::check_active_thread();
+fn assert_postmaster_startup() {
+    // This panics when called from a thread other than the main one, regardless of the
+    // `no_thread_check_in_release` feature.
+    pgrx::assert_active_thread();
 
     // SAFETY: It is safe to read this variable from the main thread.
     if unsafe { !pg_sys::process_shared_preload_libraries_in_progress } {
@@ -31,9 +31,6 @@ fn assert_postmaster_startup() -> bool {
             format!("{PG_OTEL_LIBRARY} must be loaded via shared_preload_libraries"),
         )
     }
-
-    // Return a value so this call can be passed to debug_assert!.
-    true
 }
 
 #[inline(always)]
@@ -48,7 +45,7 @@ const fn unlikely<T>(v: T) -> T {
 #[pgrx::pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     // Panic if the extension is loaded after Postgres startup.
-    assert!(assert_postmaster_startup());
+    assert_postmaster_startup();
 
     crate::config::define_guc_variables();
     crate::config::read_environment();

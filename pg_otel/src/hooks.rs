@@ -34,7 +34,8 @@ use std::{ffi, ptr, time};
 
 #[allow(clippy::missing_safety_doc)]
 pub fn install() {
-    debug_assert!(crate::assert_postmaster_startup());
+    #[cfg(debug_assertions)]
+    crate::assert_postmaster_startup();
 
     /// All logging in Postgres is initiated via the `elog` and `ereport` macros and processed by
     /// `EmitErrorReport`, which:

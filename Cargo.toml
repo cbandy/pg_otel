@@ -7,18 +7,18 @@ members = ["behavior", "pg_otel"]
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.99.1"
 license = "MIT"
 
 [workspace.dependencies]
 atoi = "3.1"
-eyre = "0.6.12"
+eyre = "0.6.14"
 googletest = "0.14"
-opentelemetry-proto = { version = "0.32.0", default-features = false }
-pgrx = "0.19.3"
-pgrx-tests = "0.19.3"
+opentelemetry-proto = { version = "0.33.0", default-features = false }
+pgrx = "0.20.1"
+pgrx-tests = "0.20.1"
 postgres = "0.19"
-prost = "0.14.4"
+prost = "0.14.6"
 reqwest = { version = "0.12", features = ["blocking"] }
 tiny_http = "0.12"
 url = "2.5"

@@ -423,7 +423,8 @@ pub fn define_guc_variables() {
 ///
 /// <https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables>
 pub fn read_environment() {
-    debug_assert!(crate::assert_postmaster_startup());
+    #[cfg(debug_assertions)]
+    crate::assert_postmaster_startup();
 
     // Set a GUC using PGC_POSTMASTER with PGC_S_ENV_VAR, the same as PostgreSQL's
     // `InitializeGUCOptionsFromEnvironment`. This has a higher precedence than default

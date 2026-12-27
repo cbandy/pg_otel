@@ -12,13 +12,10 @@ static QUEUE: QueueSharedMemory = QueueSharedMemory::new(c"pg_otel_exporter_queu
 });
 
 pub fn initialize_worker() {
-    debug_assert!(crate::assert_postmaster_startup());
+    #[cfg(debug_assertions)]
+    crate::assert_postmaster_startup();
 
-    // TODO: remove this lint after pgrx-0.20
-    #[allow(unexpected_cfgs)]
-    {
-        pgrx::pg_shmem_init!(QUEUE);
-    }
+    pgrx::pg_shmem_init!(QUEUE);
 
     // Set the "extra" value so hooks know when they are running inside this worker.
     pgrx::bgworkers::BackgroundWorkerBuilder::new("OpenTelemetry exporter")

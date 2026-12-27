@@ -92,6 +92,7 @@ The following settings cannot be changed at this time:
 ## Development
 
 `pg_otel` is built in Rust using [`pgrx`](https://github.com/pgcentralfoundation/pgrx).
+You will need Rust, Clang, LLVM, and [other libraries](https://github.com/pgcentralfoundation/pgrx#system-requirements).
 
 ### Testing
 
