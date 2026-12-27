@@ -25,12 +25,13 @@ postgres.workspace = true
 [features]
 default = ["pg15"]
 pg_test = ["dep:googletest", "dep:postgres"]
-# Historical reference: assertions for older engines supported by pgrx (pg13, pg14)
-# are preserved for comparison but are not exercised in CI (which targets actively supported pg_otel versions).
-pg13 = ["pgrx-tests/pg13", "pgrx/pg13"]
-pg14 = ["pgrx-tests/pg14", "pgrx/pg14"]
 pg15 = ["pgrx-tests/pg15", "pgrx/pg15"]
 pg16 = ["pgrx-tests/pg16", "pgrx/pg16"]
 pg17 = ["pgrx-tests/pg17", "pgrx/pg17"]
 pg18 = ["pgrx-tests/pg18", "pgrx/pg18"]
 pg19 = ["pgrx-tests/pg19", "pgrx/pg19"]
+
+[lints.rust]
+# Historical reference: pgrx dropped pg13 and pg14 in 0.20, so these cfgs are preserved
+# for comparison via check-cfg rather than selectable Cargo features.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("pg13", "pg14"))'] }
