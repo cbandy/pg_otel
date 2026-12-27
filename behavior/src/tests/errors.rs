@@ -7,8 +7,28 @@ mod tests {
     use googletest::prelude::*;
 
     #[pgrx::pg_test]
-    fn parse_error_skips_post_parse_analyze() -> Result<()> {
-        let filename = "parse_error_skips_post_parse_analyze";
+    fn syntax_error_bypasses_all_analyze_and_plan_hooks() -> Result<()> {
+        let filename = "syntax_error_bypasses_all_analyze_and_plan_hooks";
+        let mut client = super::setup_test(filename);
+        super::clear_trace(filename);
+
+        assert_that!(client.simple_query("blah"), err(anything()));
+
+        // wait for backend error handling
+        client.check_connection()?;
+
+        verify_that!(
+            super::read_trace(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry")), // ERROR: syntax error at or near "blah"
+                eq(&("xact_callback", "ABORT")),
+            ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn analysis_error_skips_post_parse_analyze() -> Result<()> {
+        let filename = "analysis_error_skips_post_parse_analyze";
         let mut client = super::setup_test(filename);
         super::clear_trace(filename);
 
@@ -20,7 +40,7 @@ mod tests {
         // wait for backend error handling
         client.check_connection()?;
 
-        // post_parse_analyze is skipped because error happens during transformation.
+        // post_parse_analyze is skipped because error happens during analysis (transformation).
         verify_that!(
             super::read_trace(filename),
             elements_are![
@@ -87,26 +107,6 @@ mod tests {
                 eq(&("ExecutorStart_hook", "end")),
                 eq(&("ExecutorRun_hook", "start")),
                 eq(&("emit_log_hook", "entry")), // ERROR: division by zero
-                eq(&("xact_callback", "ABORT")),
-            ]
-        )
-    }
-
-    #[pgrx::pg_test]
-    fn syntax_error_bypasses_all_parse_and_plan_hooks() -> Result<()> {
-        let filename = "syntax_error_bypasses_all_parse_and_plan_hooks";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
-
-        assert_that!(client.simple_query("blah"), err(anything()));
-
-        // wait for backend error handling
-        client.check_connection()?;
-
-        verify_that!(
-            super::read_trace(filename),
-            elements_are![
-                eq(&("emit_log_hook", "entry")), // ERROR: syntax error at or near "blah"
                 eq(&("xact_callback", "ABORT")),
             ]
         )
@@ -207,8 +207,8 @@ mod tests {
     }
 
     #[pgrx::pg_test]
-    fn simple_query_batch_parse_error_on_second_statement() -> Result<()> {
-        let filename = "simple_query_batch_parse_error_on_second_statement";
+    fn simple_query_batch_analysis_error_on_second_statement() -> Result<()> {
+        let filename = "simple_query_batch_analysis_error_on_second_statement";
         let mut client = super::setup_test(filename);
         super::clear_trace(filename);
 
@@ -238,7 +238,7 @@ mod tests {
                 eq(&("ExecutorFinish_hook", "end")),
                 eq(&("ExecutorEnd_hook", "start")),
                 eq(&("ExecutorEnd_hook", "end")),
-                // Statement 2: fails during parse analysis (transformStmt), skipping post_parse_analyze & planner
+                // Statement 2: fails during analysis (transformStmt), skipping post_parse_analyze & planner
                 eq(&("emit_log_hook", "entry")), // ERROR: relation does not exist
                 eq(&("xact_callback", "ABORT")),
                 // Statement 3 never executed
@@ -1242,5 +1242,162 @@ mod tests {
             emit_log_and_xact_events(filename),
             elements_are![eq(&("xact_callback", "ABORT", ""))]
         )
+    }
+
+    #[pgrx::pg_test]
+    fn do_block_syntax_analysis_and_planning_errors() -> Result<()> {
+        let filename = "do_block_syntax_analysis_and_planning_errors";
+        let mut client = super::setup_test(filename);
+
+        // Outer syntax error: fails in raw_parser before ProcessUtility_hook runs.
+        super::clear_trace(filename);
+        assert_that!(client.simple_query("DO $$"), err(anything()));
+        client.check_connection()?;
+        verify_that!(
+            super::read_trace(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry")), // ERROR: unterminated dollar-quoted string
+                eq(&("xact_callback", "ABORT")),
+            ]
+        )?;
+
+        // PL/pgSQL compile-time syntax error: inside ProcessUtility_hook(DO), skips inner pipeline hooks.
+        super::clear_trace(filename);
+        assert_that!(
+            client.simple_query("DO $$ BEGIN blah; END $$"),
+            err(anything())
+        );
+        client.check_connection()?;
+        verify_that!(
+            super::read_trace(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry")), // LOG: statement
+                eq(&("post_parse_analyze_hook", "start")),
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("ProcessUtility_hook", "start")),
+                eq(&("emit_log_hook", "entry")), // ERROR: syntax error
+                eq(&("xact_callback", "ABORT")),
+            ]
+        )?;
+
+        // Dynamic SQL syntax error: inside ProcessUtility_hook(DO). PL/pgSQL analyzes and plans
+        // the `'blah'` expression first (evaluated via simple-expression path without ExecutorStart),
+        // then raw_parser fails on `'blah'`.
+        super::clear_trace(filename);
+        assert_that!(
+            client.simple_query("DO $$ BEGIN EXECUTE 'blah'; END $$"),
+            err(anything())
+        );
+        client.check_connection()?;
+        verify_that!(
+            super::read_trace(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry")), // LOG: statement
+                eq(&("post_parse_analyze_hook", "start")),
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("ProcessUtility_hook", "start")),
+                eq(&("post_parse_analyze_hook", "start")), // `'blah'` expression
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("planner_hook", "start")),
+                eq(&("planner_hook", "end")),
+                eq(&("emit_log_hook", "entry")), // ERROR: syntax error
+                eq(&("xact_callback", "ABORT")),
+            ]
+        )?;
+
+        // Analysis error (direct): inside ProcessUtility_hook(DO), skips inner pipeline hooks.
+        super::clear_trace(filename);
+        assert_that!(
+            client.simple_query("DO $$ BEGIN PERFORM * FROM non_existent_table; END $$"),
+            err(anything())
+        );
+        client.check_connection()?;
+        verify_that!(
+            super::read_trace(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry")), // LOG: statement
+                eq(&("post_parse_analyze_hook", "start")),
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("ProcessUtility_hook", "start")),
+                eq(&("emit_log_hook", "entry")), // ERROR: relation does not exist
+                eq(&("xact_callback", "ABORT")),
+            ]
+        )?;
+
+        // Analysis error (dynamic): analyzes/plans the string expression first, then fails
+        // during analysis of the dynamic query.
+        super::clear_trace(filename);
+        assert_that!(
+            client.simple_query("DO $$ BEGIN EXECUTE 'SELECT * FROM non_existent_table'; END $$"),
+            err(anything())
+        );
+        client.check_connection()?;
+        verify_that!(
+            super::read_trace(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry")), // LOG: statement
+                eq(&("post_parse_analyze_hook", "start")),
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("ProcessUtility_hook", "start")),
+                eq(&("post_parse_analyze_hook", "start")), // SQL string expression
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("planner_hook", "start")),
+                eq(&("planner_hook", "end")),
+                eq(&("emit_log_hook", "entry")), // ERROR: relation does not exist
+                eq(&("xact_callback", "ABORT")),
+            ]
+        )?;
+
+        // Planning error (direct): enters inner post_parse_analyze_hook and planner_hook inside
+        // ProcessUtility_hook(DO), then fails before ExecutorStart_hook.
+        super::clear_trace(filename);
+        assert_that!(
+            client.simple_query("DO $$ BEGIN PERFORM 1 / 0; END $$"),
+            err(anything())
+        );
+        client.check_connection()?;
+        verify_that!(
+            super::read_trace(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry")), // LOG: statement
+                eq(&("post_parse_analyze_hook", "start")),
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("ProcessUtility_hook", "start")),
+                eq(&("post_parse_analyze_hook", "start")),
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("planner_hook", "start")),
+                eq(&("emit_log_hook", "entry")), // ERROR: division by zero
+                eq(&("xact_callback", "ABORT")),
+            ]
+        )?;
+
+        // Planning error (dynamic): analyzes/plans the string expression first, then enters
+        // post_parse_analyze_hook and planner_hook for the dynamic query before failing.
+        super::clear_trace(filename);
+        assert_that!(
+            client.simple_query("DO $$ BEGIN EXECUTE 'SELECT 1 / 0'; END $$"),
+            err(anything())
+        );
+        client.check_connection()?;
+        verify_that!(
+            super::read_trace(filename),
+            elements_are![
+                eq(&("emit_log_hook", "entry")), // LOG: statement
+                eq(&("post_parse_analyze_hook", "start")),
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("ProcessUtility_hook", "start")),
+                eq(&("post_parse_analyze_hook", "start")), // SQL string expression
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("planner_hook", "start")),
+                eq(&("planner_hook", "end")),
+                eq(&("post_parse_analyze_hook", "start")), // dynamic SELECT 1 / 0
+                eq(&("post_parse_analyze_hook", "end")),
+                eq(&("planner_hook", "start")),
+                eq(&("emit_log_hook", "entry")), // ERROR: division by zero
+                eq(&("xact_callback", "ABORT")),
+            ]
+        )?;
+
+        Ok(())
     }
 }

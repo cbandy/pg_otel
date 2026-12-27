@@ -716,4 +716,159 @@ mod tests {
             ]
         )
     }
+
+    /// Characterizes hook nesting around GUC checks/assignments for top-level vs nested `SET` and
+    /// `set_config(...)` calls.
+    #[pgrx::pg_test]
+    fn set_config_and_nested_set_hook_sequencing() -> Result<()> {
+        let filename = "set_config_and_nested_set_hook_sequencing";
+        let mut client = super::setup_test(filename);
+        let events = || -> Vec<(&'static str, &'static str, &'static str)> {
+            super::read_trace_rows(filename)
+                .into_iter()
+                .filter(|row| {
+                    matches!(
+                        row.hook,
+                        "ProcessUtility_hook"
+                            | "ExecutorStart_hook"
+                            | "ExecutorEnd_hook"
+                            | "guc_check_hook"
+                            | "guc_assign_hook"
+                    )
+                })
+                .map(|row| {
+                    let details = match (row.hook, row.phase) {
+                        ("guc_check_hook", _) | ("guc_assign_hook", _) => row.details,
+                        ("ProcessUtility_hook", "start") => row
+                            .details
+                            .split_once(" loc=")
+                            .map_or(row.details, |(h, _)| h),
+                        ("ProcessUtility_hook", "end") => row.details,
+                        ("ExecutorStart_hook", "start") => {
+                            let without_qd =
+                                row.details.split_once(' ').map_or(row.details, |(_, r)| r);
+                            without_qd
+                                .split_once(" loc=")
+                                .map_or(without_qd, |(h, _)| h)
+                        }
+                        _ => "",
+                    };
+                    (row.hook, row.phase, details)
+                })
+                .collect()
+        };
+
+        // 1. Top-level SET: ProcessUtility(var_set=true) only (no executor frame).
+        super::clear_trace(filename);
+        client.simple_query("SET behavior.guc_param = 'top_set'")?;
+        verify_that!(
+            events(),
+            elements_are![
+                eq(&("ProcessUtility_hook", "start", "var_set=true")),
+                eq(&("guc_check_hook", "PGC_S_SESSION", r#"value="top_set""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="top_set""#)),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="top_set""#)),
+            ]
+        )?;
+
+        // 2. Top-level SELECT set_config(...): Executor frame only (no ProcessUtility_hook).
+        super::clear_trace(filename);
+        client.simple_query("SELECT set_config('behavior.guc_param', 'top_sc', false)")?;
+        verify_that!(
+            events(),
+            elements_are![
+                eq(&(
+                    "ExecutorStart_hook",
+                    "start",
+                    r#"parallel_mode=false guc_param="top_set""#
+                )),
+                eq(&("ExecutorStart_hook", "end", "")),
+                eq(&("guc_check_hook", "PGC_S_SESSION", r#"value="top_sc""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="top_sc""#)),
+                eq(&("ExecutorEnd_hook", "start", "")),
+                eq(&("ExecutorEnd_hook", "end", "")),
+            ]
+        )?;
+
+        // 3. SET inside DO: nested ProcessUtility(var_set=true) inside ProcessUtility(var_set=false).
+        super::clear_trace(filename);
+        client.simple_query("DO $$ BEGIN SET behavior.guc_param = 'do_set'; END $$")?;
+        verify_that!(
+            events(),
+            elements_are![
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=false guc_param="top_sc""#
+                )),
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=true guc_param="top_sc""#
+                )),
+                eq(&("guc_check_hook", "PGC_S_SESSION", r#"value="do_set""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="do_set""#)),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="do_set""#)),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="do_set""#)),
+            ]
+        )?;
+
+        // 4. set_config inside DO: Executor frame inside ProcessUtility(var_set=false).
+        super::clear_trace(filename);
+        client.simple_query(
+            "DO $$ BEGIN PERFORM set_config('behavior.guc_param', 'do_sc', false); END $$",
+        )?;
+        verify_that!(
+            events(),
+            elements_are![
+                eq(&(
+                    "ProcessUtility_hook",
+                    "start",
+                    r#"var_set=false guc_param="do_set""#
+                )),
+                eq(&(
+                    "ExecutorStart_hook",
+                    "start",
+                    r#"parallel_mode=false guc_param="do_set""#
+                )),
+                eq(&("ExecutorStart_hook", "end", "")),
+                eq(&("guc_check_hook", "PGC_S_SESSION", r#"value="do_sc""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="do_sc""#)),
+                eq(&("ExecutorEnd_hook", "start", "")),
+                eq(&("ExecutorEnd_hook", "end", "")),
+                eq(&("ProcessUtility_hook", "end", r#"guc_param="do_sc""#)),
+            ]
+        )?;
+
+        // 5. set_config inside PL/pgSQL function: inner Executor frame inside outer Executor frame.
+        client.simple_query(
+            "CREATE OR REPLACE FUNCTION fn_guc_sc() RETURNS void LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM set_config('behavior.guc_param', 'fn_sc', false); END $$",
+        )?;
+        super::clear_trace(filename);
+        client.simple_query("SELECT fn_guc_sc()")?;
+        verify_that!(
+            events(),
+            elements_are![
+                eq(&(
+                    "ExecutorStart_hook",
+                    "start",
+                    r#"parallel_mode=false guc_param="do_sc""#
+                )),
+                eq(&("ExecutorStart_hook", "end", "")),
+                eq(&(
+                    "ExecutorStart_hook",
+                    "start",
+                    r#"parallel_mode=false guc_param="do_sc""#
+                )),
+                eq(&("ExecutorStart_hook", "end", "")),
+                eq(&("guc_check_hook", "PGC_S_SESSION", r#"value="fn_sc""#)),
+                eq(&("guc_assign_hook", "entry", r#"value="fn_sc""#)),
+                eq(&("ExecutorEnd_hook", "start", "")),
+                eq(&("ExecutorEnd_hook", "end", "")),
+                eq(&("ExecutorEnd_hook", "start", "")),
+                eq(&("ExecutorEnd_hook", "end", "")),
+            ]
+        )
+    }
 }

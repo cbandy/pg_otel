@@ -1494,6 +1494,60 @@ mod tests {
                 eq(&("xact_callback", "PRE_COMMIT", "state", false, "")),
                 eq(&("xact_callback", "COMMIT", "", false, "")),
             ]
+        )?;
+
+        // Subcase E: PREPARE TRANSACTION in a subtransaction-aborted block (TBLOCK_SUBABORT).
+        // Unlike TBLOCK_ABORT (TBLOCK_ABORT_END), TBLOCK_SUBABORT_END exits ProcessUtility with
+        // `!IsTransactionState() && IsSubTransaction()` and still fires `xact_callback(ABORT)`.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        client.simple_query("SAVEPOINT s1")?;
+        assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
+        client.check_connection()?;
+        client.simple_query("PREPARE TRANSACTION 'behavior_2pc_subaborted'")?;
+        client.simple_query("SELECT 1")?;
+        let subaborted_events = tx_lifecycle(filename);
+        let subaborted_prepared_count: i64 = client
+            .query_one(
+                "SELECT count(*)::bigint FROM pg_prepared_xacts WHERE gid = 'behavior_2pc_subaborted'",
+                &[],
+            )?
+            .get(0);
+        verify_that!(subaborted_prepared_count, eq(0))?;
+        verify_that!(
+            subaborted_events,
+            elements_are![
+                // BEGIN
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // SAVEPOINT s1
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "block sub")),
+                eq(&("subxact_callback", "START_SUB", "state block sub")),
+                // SELECT 1 / 0 -> subxact abort (TBLOCK_SUBINPROGRESS -> TBLOCK_SUBABORT)
+                eq(&("emit_log_hook", "entry", "state block sub")),
+                eq(&("emit_log_hook", "entry", "state block sub")),
+                eq(&("subxact_callback", "ABORT_SUB", "block sub")),
+                // PREPARE TRANSACTION in TBLOCK_SUBABORT -> TBLOCK_SUBABORT_END -> xact_callback(ABORT)
+                eq(&("emit_log_hook", "entry", "block aborted sub")),
+                eq(&("ProcessUtility_hook", "start", "block aborted sub")),
+                eq(&("ProcessUtility_hook", "end", "block sub")),
+                eq(&("xact_callback", "ABORT", "block")),
+                // SELECT 1 runs at autocommit
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ExecutorStart_hook", "start", "state")),
+                eq(&("ExecutorStart_hook", "end", "state")),
+                eq(&("ExecutorRun_hook", "start", "state")),
+                eq(&("ExecutorRun_hook", "end", "state")),
+                eq(&("ExecutorFinish_hook", "start", "state")),
+                eq(&("ExecutorFinish_hook", "end", "state")),
+                eq(&("ExecutorEnd_hook", "start", "state")),
+                eq(&("ExecutorEnd_hook", "end", "state")),
+                eq(&("xact_callback", "PRE_COMMIT", "state")),
+                eq(&("xact_callback", "COMMIT", "")),
+            ]
         )
     }
 
@@ -1739,6 +1793,125 @@ mod tests {
                 eq(&("xact_callback", "PRE_COMMIT", "state")),
                 eq(&("xact_callback", "COMMIT", "")),
             ]
+        )
+    }
+
+    #[pgrx::pg_test]
+    fn rollback_to_missing_savepoint_in_aborted_block_skips_utility_end_and_callbacks() -> Result<()>
+    {
+        let filename = "tx_state_rollback_to_missing_savepoint_in_aborted_block_skips_utility_end_and_callbacks";
+        let mut client = super::setup_test(filename);
+
+        // Subcase A: `ROLLBACK TO missing` (3B001) inside TBLOCK_ABORT enters ProcessUtility_hook,
+        // longjmps out before ProcessUtility_hook(end), emits ERROR 3B001 while aborted=true, and
+        // fires neither xact_callback nor subxact_callback before the subsequent ROLLBACK.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
+        client.check_connection()?;
+        assert_that!(
+            client.simple_query("ROLLBACK TO missing"),
+            err(predicate(|e: &postgres::Error| {
+                e.code().is_some_and(|c| c.code() == "3B001")
+            }))
+        );
+        client.check_connection()?;
+        client.simple_query("ROLLBACK")?;
+
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                // BEGIN
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // SELECT 1 / 0
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("xact_callback", "ABORT", "block")),
+                // ROLLBACK TO missing -> ProcessUtility_hook(start), then ERROR 3B001 without end/callbacks
+                eq(&("emit_log_hook", "entry", "block aborted")),
+                eq(&("ProcessUtility_hook", "start", "block aborted")),
+                eq(&("emit_log_hook", "entry", "block aborted")),
+                // ROLLBACK ends TBLOCK_ABORT_END
+                eq(&("emit_log_hook", "entry", "block aborted")),
+                eq(&("ProcessUtility_hook", "start", "block aborted")),
+                eq(&("ProcessUtility_hook", "end", "block")),
+            ]
+        )?;
+        verify_that!(
+            emit_log_events(filename),
+            contains(eq(&(
+                "emit_log_hook",
+                "entry",
+                "block aborted",
+                true,
+                "3B001"
+            )))
+        )?;
+
+        // Subcase B: `ROLLBACK TO missing` (3B001) inside TBLOCK_SUBABORT likewise skips
+        // ProcessUtility_hook(end) and abort callbacks, leaving the block in TBLOCK_SUBABORT
+        // until `ROLLBACK TO s1` recovers it.
+        super::clear_trace(filename);
+        client.simple_query("BEGIN")?;
+        client.simple_query("SAVEPOINT s1")?;
+        assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
+        client.check_connection()?;
+        assert_that!(
+            client.simple_query("ROLLBACK TO missing"),
+            err(predicate(|e: &postgres::Error| {
+                e.code().is_some_and(|c| c.code() == "3B001")
+            }))
+        );
+        client.check_connection()?;
+        client.simple_query("ROLLBACK TO s1")?;
+        client.simple_query("COMMIT")?;
+
+        verify_that!(
+            tx_lifecycle(filename),
+            elements_are![
+                // BEGIN
+                eq(&("emit_log_hook", "entry", "state")),
+                eq(&("ProcessUtility_hook", "start", "state")),
+                eq(&("ProcessUtility_hook", "end", "state block")),
+                // SAVEPOINT s1
+                eq(&("emit_log_hook", "entry", "state block")),
+                eq(&("ProcessUtility_hook", "start", "state block")),
+                eq(&("ProcessUtility_hook", "end", "block sub")),
+                eq(&("subxact_callback", "START_SUB", "state block sub")),
+                // SELECT 1 / 0 -> TBLOCK_SUBABORT
+                eq(&("emit_log_hook", "entry", "state block sub")),
+                eq(&("emit_log_hook", "entry", "state block sub")),
+                eq(&("subxact_callback", "ABORT_SUB", "block sub")),
+                // ROLLBACK TO missing -> ProcessUtility_hook(start), then ERROR 3B001 without end/callbacks
+                eq(&("emit_log_hook", "entry", "block aborted sub")),
+                eq(&("ProcessUtility_hook", "start", "block aborted sub")),
+                eq(&("emit_log_hook", "entry", "block aborted sub")),
+                // ROLLBACK TO s1 recovers TBLOCK_SUBABORT -> TBLOCK_SUBINPROGRESS
+                eq(&("emit_log_hook", "entry", "block aborted sub")),
+                eq(&("ProcessUtility_hook", "start", "block aborted sub")),
+                eq(&("ProcessUtility_hook", "end", "block sub")),
+                eq(&("subxact_callback", "START_SUB", "state block sub")),
+                // COMMIT
+                eq(&("emit_log_hook", "entry", "state block sub")),
+                eq(&("ProcessUtility_hook", "start", "state block sub")),
+                eq(&("ProcessUtility_hook", "end", "state block sub")),
+                eq(&("subxact_callback", "OTHER_SUB", "state block sub")),
+                eq(&("subxact_callback", "COMMIT_SUB", "block sub")),
+                eq(&("xact_callback", "PRE_COMMIT", "state block")),
+                eq(&("xact_callback", "COMMIT", "block")),
+            ]
+        )?;
+        verify_that!(
+            emit_log_events(filename),
+            contains(eq(&(
+                "emit_log_hook",
+                "entry",
+                "block aborted sub",
+                true,
+                "3B001"
+            )))
         )
     }
 }

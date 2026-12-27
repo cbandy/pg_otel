@@ -120,7 +120,7 @@ PostgreSQL error processing provides two complementary interception mechanisms: 
 
 | Hook / Stack Variable | Invocation & Interception | Process Context | Telemetry Relevance |
 | :--- | :--- | :--- | :--- |
-| **`error_context_stack`** | Thread-local linked list of callbacks invoked during `ereport()`. | **All Processes** (Client Backend, Workers) | **Context Producer**: Calling `errcontext("...")` injects active OpenTelemetry `trace_id` and `span_id` directly into the error context, making trace identifiers visible in client wire protocol `ErrorResponse` (field `'W'`) and PostgreSQL server logs (`CONTEXT:`). |
+| **`error_context_stack`** | Thread-local linked list of callbacks invoked during `ereport()`. | **All Processes** (Client Backend, Workers) | **Context Producer**: Calling `errcontext("...")` injects active OpenTelemetry `trace_id` and `span_id` directly into the error context, making trace identifiers visible in client wire protocol `ErrorResponse` (field `'W'`) and PostgreSQL server logs (`CONTEXT:`). Runs even when `output_to_server` is `false`, **but** `PostgresMain` resets it to `NULL` on error recovery (`postgres.c:2967, 4408`; `elog.c:437, 2042`), so it cannot serve as a persistent fallback hook. |
 | **`emit_log_hook`** | Intercepts fully assembled error/warning records before server output. | **All Processes** (Client Backend, Autovacuum, Checkpointer, Bgworker) | **Telemetry Consumer**: Emits OpenTelemetry log records, attaches exception events to spans, and marks span status as `Error` with the SQLSTATE error code. |
 
 ---
@@ -198,5 +198,7 @@ Unlike the global function pointers above, these APIs maintain linked lists of r
 Extensions registering custom GUC parameters can attach callbacks to validate, apply, and display settings:
 
 - **Check Hook**: Validates parameter values upon `SET` or configuration reload. Returns `false` or calls `GUC_check_errdetail()` to reject invalid configurations.
+  Note that `set_config_with_handle()` skips `check_hook` when `value == NULL && source != PGC_S_DEFAULT`.
 - **Assign Hook**: Invoked when a validated GUC value is committed. Used to apply configuration changes atomically.
+  Note that `AtEOXact_GUC()` also invokes `assign_hook` on rollback/restore, and it receives no `GucSource`.
 - **Show Hook**: Customizes string formatting when querying `SHOW <param>` or `pg_settings`.
