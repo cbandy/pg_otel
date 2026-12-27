@@ -5,7 +5,11 @@ use std::{ffi, time};
 
 /// Combines timestamp, edata, and Postgres process metadata into an OTLP LogsData payload
 /// and pushes it into the shared memory queue.
-pub(crate) fn emit_log(timestamp: time::SystemTime, edata: &pg_sys::ErrorData) -> eyre::Result<()> {
+pub(crate) fn record(
+    timestamp: time::SystemTime,
+    edata: &pg_sys::ErrorData,
+    context: Option<&crate::context::SpanContext>,
+) -> eyre::Result<()> {
     use crate::otlp::*;
 
     if !edata.output_to_server {
@@ -65,9 +69,8 @@ pub(crate) fn emit_log(timestamp: time::SystemTime, edata: &pg_sys::ErrorData) -
     }
 
     if edata.sqlerrcode != 0 {
-        attributes.str_unchecked("db.postgresql.state_code", unsafe {
-            pg_sys::unpack_sql_state(edata.sqlerrcode)
-        });
+        let sqlstate = crate::SqlState(edata.sqlerrcode);
+        attributes.string("db.postgresql.state_code", sqlstate);
     }
 
     // Select severity number and text according to the OpenTelemetry Log Data Model and the
@@ -152,7 +155,7 @@ pub(crate) fn emit_log(timestamp: time::SystemTime, edata: &pg_sys::ErrorData) -
         record = record.severity_number(n).severity_text(t);
     }
 
-    if let Some(ctx) = crate::tracing::current_span_context() {
+    if let Some(ctx) = context {
         record = record
             .trace_id(ctx.trace_id)
             .span_id(ctx.span_id)

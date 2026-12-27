@@ -3,6 +3,7 @@
 mod config;
 mod context;
 mod encoding;
+mod execution;
 mod exporter;
 mod hooks;
 mod logging;
@@ -37,6 +38,33 @@ fn assert_postmaster_startup() {
 const fn unlikely<T>(v: T) -> T {
     core::hint::cold_path();
     v
+}
+
+/// Packed SQLSTATE, `sqlerrcode` of [`pg_sys::ErrorData`].
+#[derive(Clone, Copy)]
+struct SqlState(core::ffi::c_int);
+
+impl SqlState {
+    /// Returns self as five visible ASCII bytes (`0x30..=0x6F`), which are always valid UTF-8.
+    const fn to_bytes(self) -> [u8; 5] {
+        // Same 6-bit unpacking as `pgrx::PGUNSIXBIT!` and `pg_sys::unpack_sql_state`.
+        let mut code = self.0;
+        let mut bytes = [0u8; 5];
+        let mut i = 0;
+        while i < bytes.len() {
+            bytes[i] = ((code & 0x3F) as u8) + b'0';
+            code >>= 6;
+            i += 1;
+        }
+        bytes
+    }
+}
+
+impl From<SqlState> for String {
+    fn from(state: SqlState) -> Self {
+        // SAFETY: `SqlState::to_bytes` always returns valid ASCII.
+        unsafe { String::from_utf8_unchecked(state.to_bytes().to_vec()) }
+    }
 }
 
 /// Postmaster calls this once, just after the module is dynamically loaded.
@@ -90,6 +118,7 @@ pub mod pg_test {
         vec![
             "otel.otlp_batch_max_delay = '10ms'",
             "otel.otlp_timeout = '5s'",
+            "max_prepared_transactions = 5",
             Box::leak(endpoint.into_boxed_str()),
             Box::leak(preload.into_boxed_str()),
         ]
@@ -115,4 +144,61 @@ pub fn connect_test_client() -> postgres::Client {
     .unwrap();
 
     postgres::Client::connect(&conn_str, postgres::NoTls).unwrap()
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+#[pgrx::pg_schema]
+mod tests {
+    use super::*;
+    use googletest::prelude::*;
+
+    #[pgrx::pg_test]
+    fn sql_state_unpacks_standard_and_custom_codes() {
+        let unpack = |state: SqlState| unsafe {
+            std::ffi::CStr::from_ptr(pg_sys::unpack_sql_state(state.0))
+                .to_str()
+                .unwrap()
+        };
+
+        let success = SqlState(0);
+        assert_that!(String::from(success), eq("00000"));
+        assert_that!(String::from(success), eq(unpack(success)));
+
+        let div_zero = SqlState(pgrx::PgSqlErrorCode::ERRCODE_DIVISION_BY_ZERO as core::ffi::c_int);
+        assert_that!(String::from(div_zero), eq("22012"));
+        assert_that!(String::from(div_zero), eq(unpack(div_zero)));
+
+        let savepoint = SqlState(pgrx::MAKE_SQLSTATE!(b'3', b'B', b'0', b'0', b'1').get());
+        assert_that!(String::from(savepoint), eq("3B001"));
+        assert_that!(String::from(savepoint), eq(unpack(savepoint)));
+
+        let raise = SqlState(pgrx::MAKE_SQLSTATE!(b'P', b'0', b'0', b'0', b'1').get());
+        assert_that!(String::from(raise), eq("P0001"));
+        assert_that!(String::from(raise), eq(unpack(raise)));
+
+        let custom = SqlState(pgrx::MAKE_SQLSTATE!(b'M', b'Y', b'0', b'0', b'1').get());
+        assert_that!(String::from(custom), eq("MY001"));
+        assert_that!(String::from(custom), eq(unpack(custom)));
+
+        // Exhaustively verify every 6-bit value in all 5 lanes matches `unpack_sql_state` and
+        // stays within visible ASCII (`0x30..=0x6F`).
+        for lane in 0..5 {
+            for val in 0..64 {
+                let state = SqlState(val << (lane * 6));
+                for b in state.to_bytes() {
+                    assert_that!(b, all!(ge(0x30), le(0x6F)));
+                }
+                assert_that!(String::from(state), eq(unpack(state)));
+            }
+        }
+
+        // Top 2 bits (including sign bit) are never read and must not affect the 5 bytes.
+        for raw in [-1, core::ffi::c_int::MIN, 1 << 30] {
+            let state = SqlState(raw);
+            for b in state.to_bytes() {
+                assert_that!(b, all!(ge(0x30), le(0x6F)));
+            }
+            assert_that!(String::from(state), eq(unpack(state)));
+        }
+    }
 }

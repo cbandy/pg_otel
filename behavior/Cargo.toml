@@ -35,3 +35,4 @@ pg19 = ["pgrx-tests/pg19", "pgrx/pg19"]
 # Historical reference: pgrx dropped pg13 and pg14 in 0.20, so these cfgs are preserved
 # for comparison via check-cfg rather than selectable Cargo features.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("pg13", "pg14"))'] }
+unused_unsafe = "deny"
