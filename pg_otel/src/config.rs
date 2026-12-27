@@ -106,8 +106,41 @@ static GUC_TRACE_TRANSACTIONS: GucBool = GucBool::new(true);
 static GUC_TRACEPARENT: GucString = GucString::new(None);
 static GUC_TRACESTATE: GucString = GucString::new(None);
 
+/// Tracks what is currently allowed to write `otel.traceparent` and `otel.tracestate`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TraceContextWrite {
+    #[default]
+    Denied,
+    Client,
+    Internal,
+}
+
+/// Restores the previous [`TraceContextWrite`] when dropped.
+#[must_use]
+pub struct TraceContextWriteGuard(TraceContextWrite);
+
+impl TraceContextWriteGuard {
+    fn enter(mode: TraceContextWrite) -> Self {
+        Self(TRACE_CONTEXT_WRITE.replace(mode))
+    }
+}
+
+impl Drop for TraceContextWriteGuard {
+    fn drop(&mut self) {
+        TRACE_CONTEXT_WRITE.set(self.0);
+    }
+}
+
 thread_local! {
-    static UPDATING_SELF: Cell<bool> = const { Cell::new(false) };
+    static TRACEPARENT_RECEIVED: Cell<bool> = const { Cell::new(false) };
+    static TRACESTATE_RECEIVED: Cell<bool> = const { Cell::new(false) };
+    static TRACE_CONTEXT_WRITE: Cell<TraceContextWrite> = const { Cell::new(TraceContextWrite::Denied) };
+}
+
+/// Allows client code (`SET`/`RESET` statements) to assign `otel.traceparent` or `otel.tracestate`
+/// for the lifetime of the returned guard.
+pub fn allow_client_trace_context() -> TraceContextWriteGuard {
+    TraceContextWriteGuard::enter(TraceContextWrite::Client)
 }
 
 /// Registers all `otel.*` configuration options in PostgreSQL's GUC registry during `_PG_init`.
@@ -345,7 +378,7 @@ pub fn define_guc_variables() {
             GucContext::Userset, // self-service for everyone, any time
             GucFlags::empty(),   // visible to everyone
             Some(check_traceparent),
-            None,
+            Some(assign_traceparent),
             None,
         );
 
@@ -354,23 +387,36 @@ pub fn define_guc_variables() {
             value: Option<ffi::CString>,
             source: GucSource::Type,
         ) -> Result<(), GucCheckError> {
-            let Some(v) = value else { return Ok(()) };
+            let Some(v) = value else {
+                return Ok(());
+            };
             let s = v.to_str().map_err(check_error)?;
 
             if !s.is_empty() {
-                if !UPDATING_SELF.get() {
-                    if source == GucSource::PGC_S_TEST {
-                        return Err(check_error("cannot persist across restarts"));
-                    }
-                    if crate::tracing::execution_depth() > 1 {
-                        return Err(check_error("cannot set inside a nested statement"));
-                    }
+                let mode = TRACE_CONTEXT_WRITE.get();
+                if mode != TraceContextWrite::Internal
+                    && !matches!(source, GucSource::PGC_S_CLIENT | GucSource::PGC_S_SESSION)
+                {
+                    return Err(check_error("cannot persist across restarts"));
+                }
+                if mode == TraceContextWrite::Denied
+                    && !unsafe { pg_sys::InitializingParallelWorker }
+                {
+                    // Also rejects startup options (`PGC_S_CLIENT`) until startup behavior is defined.
+                    return Err(check_error("must be set via a top-level SET statement"));
                 }
                 let headers = crate::context::Headers::new(s, None);
                 crate::context::SpanContext::try_from(headers)
                     .map_err(|_| check_error("invalid traceparent format"))?;
             }
             Ok(())
+        }
+
+        #[pgrx::pg_guc_hook(assign)]
+        fn assign_traceparent(value: Option<ffi::CString>) {
+            if TRACE_CONTEXT_WRITE.get() == TraceContextWrite::Client {
+                TRACEPARENT_RECEIVED.set(value.is_some_and(|s| !s.is_empty()));
+            }
         }
     }
 
@@ -383,7 +429,7 @@ pub fn define_guc_variables() {
             GucContext::Userset, // self-service for everyone, any time
             GucFlags::empty(),   // visible to everyone
             Some(check_tracestate),
-            None,
+            Some(assign_tracestate),
             None,
         );
 
@@ -392,18 +438,33 @@ pub fn define_guc_variables() {
             value: Option<ffi::CString>,
             source: GucSource::Type,
         ) -> Result<(), GucCheckError> {
-            let Some(v) = value else { return Ok(()) };
+            let Some(v) = value else {
+                return Ok(());
+            };
             let s = v.to_str().map_err(check_error)?;
 
-            if !s.is_empty() && !UPDATING_SELF.get() {
-                if source == GucSource::PGC_S_TEST {
+            if !s.is_empty() {
+                let mode = TRACE_CONTEXT_WRITE.get();
+                if mode != TraceContextWrite::Internal
+                    && !matches!(source, GucSource::PGC_S_CLIENT | GucSource::PGC_S_SESSION)
+                {
                     return Err(check_error("cannot persist across restarts"));
                 }
-                if crate::tracing::execution_depth() > 1 {
-                    return Err(check_error("cannot set inside a nested statement"));
+                if mode == TraceContextWrite::Denied
+                    && !unsafe { pg_sys::InitializingParallelWorker }
+                {
+                    // Also rejects startup options (`PGC_S_CLIENT`) until startup behavior is defined.
+                    return Err(check_error("must be set via a top-level SET statement"));
                 }
             }
             Ok(())
+        }
+
+        #[pgrx::pg_guc_hook(assign)]
+        fn assign_tracestate(value: Option<ffi::CString>) {
+            if TRACE_CONTEXT_WRITE.get() == TraceContextWrite::Client {
+                TRACESTATE_RECEIVED.set(value.is_some_and(|s| !s.is_empty()));
+            }
         }
     }
 }
@@ -637,7 +698,8 @@ pub fn sqlcommenter() -> bool {
 
 /// Clears the session GUCs `otel.traceparent` and `otel.tracestate`.
 pub fn clear_trace_context() {
-    UPDATING_SELF.set(true);
+    let _guard = TraceContextWriteGuard::enter(TraceContextWrite::Internal);
+
     GucString::set::<1>(
         c"otel.traceparent",
         "",
@@ -652,7 +714,6 @@ pub fn clear_trace_context() {
         pg_sys::GucSource::PGC_S_SESSION, // highest precedence
         pg_sys::PGERROR as i32,
     );
-    UPDATING_SELF.set(false);
 }
 
 /// Reads the incoming W3C trace context from session GUCs `otel.traceparent` and `otel.tracestate` without clearing them.
@@ -665,7 +726,8 @@ pub fn read_trace_context() -> Option<crate::context::SpanContext> {
 
 /// Sets session GUCs `otel.traceparent` and `otel.tracestate` to propagate active trace context to parallel workers.
 pub fn set_trace_context(traceparent: &str, tracestate: &str) {
-    UPDATING_SELF.set(true);
+    let _guard = TraceContextWriteGuard::enter(TraceContextWrite::Internal);
+
     // W3C traceparent is 55 bytes (§ 3.2) plus some extra room.
     GucString::set::<64>(
         c"otel.traceparent",
@@ -683,14 +745,38 @@ pub fn set_trace_context(traceparent: &str, tracestate: &str) {
             pg_sys::GucSource::PGC_S_SESSION, // highest precedence
             pg_sys::PGERROR as i32,
         );
+    } else if GUC_TRACESTATE.as_cstr().is_some() {
+        GucString::set::<1>(
+            c"otel.tracestate",
+            "",
+            pg_sys::GucContext::PGC_INTERNAL, // part of an internal operation
+            pg_sys::GucSource::PGC_S_SESSION, // highest precedence
+            pg_sys::PGERROR as i32,
+        );
     }
-    UPDATING_SELF.set(false);
 }
 
 /// Consumes and clears incoming W3C trace context from session GUCs `otel.traceparent` and `otel.tracestate`.
 pub fn take_trace_context() -> Option<crate::context::SpanContext> {
-    let ctx = read_trace_context();
-    if ctx.is_some() || GUC_TRACEPARENT.as_cstr().is_some() || GUC_TRACESTATE.as_cstr().is_some() {
+    let tp_received = TRACEPARENT_RECEIVED.replace(false);
+    let ts_received = TRACESTATE_RECEIVED.replace(false);
+
+    let ctx = if tp_received {
+        GUC_TRACEPARENT
+            .as_cstr()
+            .and_then(|c| c.to_str().ok())
+            .and_then(|tp_str| {
+                let ts_str = ts_received
+                    .then(|| GUC_TRACESTATE.as_cstr().and_then(|s| s.to_str().ok()))
+                    .flatten();
+                let headers = crate::context::Headers::new(tp_str, ts_str);
+                crate::context::SpanContext::try_from(headers).ok()
+            })
+    } else {
+        None
+    };
+
+    if GUC_TRACEPARENT.as_cstr().is_some() || GUC_TRACESTATE.as_cstr().is_some() {
         clear_trace_context();
     }
     ctx

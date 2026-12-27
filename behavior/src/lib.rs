@@ -211,7 +211,7 @@ pub extern "C-unwind" fn _PG_init() {
             } else {
                 unsafe { pg_sys::standard_ExecutorEnd(query) };
             }
-            if unsafe { pg_sys::ParallelWorkerNumber } < 0
+            if !pgrx::IsParallelWorker!()
                 && parallel_mode
                 && guc_string(&GUC_GUC_PARAM).as_deref() == Some("propagated_by_executor_start")
             {
@@ -298,7 +298,7 @@ pub extern "C-unwind" fn _PG_init() {
         ) {
             let parallel_mode = unsafe { assert_query_desc("ExecutorStart_hook", query) };
 
-            if unsafe { pg_sys::ParallelWorkerNumber } < 0
+            if !pgrx::IsParallelWorker!()
                 && parallel_mode
                 && guc_string(&GUC_GUC_PARAM).as_deref() == Some("propagate_on_executor_start")
             {

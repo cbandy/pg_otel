@@ -38,6 +38,11 @@ impl KeyValueListBuilder {
         self
     }
 
+    pub fn string<V: Into<String>>(&mut self, k: &str, v: V) -> &mut Self {
+        self.0.push(KeyValue::new(k, AnyValue::new_string(v)));
+        self
+    }
+
     pub fn str_unchecked(&mut self, k: &str, v: *const ffi::c_char) -> &mut Self {
         self.0.push(KeyValue::new(k, new_str_unchecked(v)));
         self

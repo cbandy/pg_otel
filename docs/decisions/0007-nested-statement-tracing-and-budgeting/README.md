@@ -61,6 +61,11 @@ Chosen option: **Option 4 (Statement-Level Tracing with Two-Tier Budgeting and D
 - **Good**: **Scalar expressions ignored**. Queries like `SELECT ST_Intersects(…) FROM big_table` execute zero sub-statements and emit exactly one `SELECT` span.
 - **Bad**: Procedural control flow (`IF`, assignments, loops without SQL) is not visible as separate spans.
 
+> [!NOTE]
+> **2026-11-26**:
+> `fmgr_hook` was later added strictly to track budget, so a routine-local limit or silencing cannot clamp the enclosing statement's budget.
+> Statement spans are still emitted exclusively via executor and utility hooks—never per FMGR or scalar function call.
+
 ---
 
 ## Technical Specifications
@@ -166,6 +171,11 @@ thread_local! {
      - Attach attribute `otel.dropped_child_spans = DROPPED_NESTED_STATEMENTS`.
    - Record `end_time_unix_nano`.
    - Dispatch span to shared memory export queue.
+
+> [!NOTE]
+> **2026-11-26**:
+> The stack and budget state machine later moved out of `tracing` into `execution`, decoupling context and budget tracking from span emission.
+> Routine frames entered via `fmgr_hook` delegate and refund sub-budgets using the same mechanism.
 
 ### 4. Error Unwinding and Crash Safety
 
