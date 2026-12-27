@@ -1711,4 +1711,120 @@ mod tests {
             }
         }
     }
+
+    /// Characterizes hook ordering and statement offsets when `SET` or `BEGIN` fails inside
+    /// `ProcessUtility` (before `ProcessUtility_hook` returns).
+    #[pgrx::pg_test]
+    fn leading_comment_before_failing_set_and_begin() -> Result<()> {
+        let filename = "leading_comment_before_failing_set_and_begin";
+        let mut client = super::setup_test(filename);
+
+        let extract_events = || -> Vec<(&'static str, &'static str, &'static str)> {
+            super::read_trace_rows(filename)
+                .into_iter()
+                .filter(|row| {
+                    matches!(
+                        row.hook,
+                        "ProcessUtility_hook"
+                            | "ExecutorStart_hook"
+                            | "emit_log_hook"
+                            | "xact_callback"
+                    )
+                })
+                .map(|row| {
+                    let detail = match (row.hook, row.phase) {
+                        ("ProcessUtility_hook" | "ExecutorStart_hook", "start") => row
+                            .details
+                            .find("loc=")
+                            .map_or(row.details, |i| &row.details[i..]),
+                        ("emit_log_hook", _) => row
+                            .details
+                            .split_once("sqlstate=")
+                            .and_then(|(_, rest)| rest.split_once(' '))
+                            .map_or("", |(s, _)| s),
+                        _ => "",
+                    };
+                    (row.hook, row.phase, detail)
+                })
+                .collect()
+        };
+
+        // 1. Failing SET at start of batch: emit_log_hook fires before ProcessUtility_hook returns,
+        //    and SELECT 1 never runs.
+        super::clear_trace(filename);
+        let sql_set = "/* tp=1 */ SET work_mem = 'invalid'; SELECT 1;";
+        assert_that!(client.simple_query(sql_set), err(anything()));
+        client.check_connection()?;
+        std::cfg_select! {
+            any(
+                feature = "pg13",
+                feature = "pg14",
+                feature = "pg15",
+                feature = "pg16",
+                feature = "pg17",
+            ) => {
+                verify_that!(
+                    extract_events(),
+                    elements_are![
+                        eq(&("emit_log_hook", "entry", "00000")),
+                        eq(&("ProcessUtility_hook", "start", "loc=0 len=35 sql=\"/* tp=1 */ SET work_mem = 'invalid'; SELECT 1;\"")),
+                        eq(&("emit_log_hook", "entry", "22023")),
+                        eq(&("xact_callback", "ABORT", "")),
+                    ]
+                )?;
+            }
+            _ => {
+                verify_that!(
+                    extract_events(),
+                    elements_are![
+                        eq(&("emit_log_hook", "entry", "00000")),
+                        eq(&("ProcessUtility_hook", "start", "loc=11 len=24 sql=\"/* tp=1 */ SET work_mem = 'invalid'; SELECT 1;\"")),
+                        eq(&("emit_log_hook", "entry", "22023")),
+                        eq(&("xact_callback", "ABORT", "")),
+                    ]
+                )?;
+            }
+        }
+
+        // 2. Failing BEGIN mid-batch: SELECT 1 completes, then BEGIN enters ProcessUtility_hook
+        //    and fails with 25001 before returning.
+        super::clear_trace(filename);
+        let sql_begin = "SELECT 1; /* tp=2 */ BEGIN ISOLATION LEVEL SERIALIZABLE;";
+        assert_that!(client.simple_query(sql_begin), err(anything()));
+        client.check_connection()?;
+        std::cfg_select! {
+            any(
+                feature = "pg13",
+                feature = "pg14",
+                feature = "pg15",
+                feature = "pg16",
+                feature = "pg17",
+            ) => {
+                verify_that!(
+                    extract_events(),
+                    elements_are![
+                        eq(&("emit_log_hook", "entry", "00000")),
+                        eq(&("ExecutorStart_hook", "start", "loc=0 len=8 sql=\"SELECT 1; /* tp=2 */ BEGIN ISOLATION LEVEL SERIALIZABLE;\"")),
+                        eq(&("ExecutorStart_hook", "end", "")),
+                        eq(&("ProcessUtility_hook", "start", "loc=9 len=46 sql=\"SELECT 1; /* tp=2 */ BEGIN ISOLATION LEVEL SERIALIZABLE;\"")),
+                        eq(&("emit_log_hook", "entry", "25001")),
+                        eq(&("xact_callback", "ABORT", "")),
+                    ]
+                )
+            }
+            _ => {
+                verify_that!(
+                    extract_events(),
+                    elements_are![
+                        eq(&("emit_log_hook", "entry", "00000")),
+                        eq(&("ExecutorStart_hook", "start", "loc=0 len=8 sql=\"SELECT 1; /* tp=2 */ BEGIN ISOLATION LEVEL SERIALIZABLE;\"")),
+                        eq(&("ExecutorStart_hook", "end", "")),
+                        eq(&("ProcessUtility_hook", "start", "loc=21 len=34 sql=\"SELECT 1; /* tp=2 */ BEGIN ISOLATION LEVEL SERIALIZABLE;\"")),
+                        eq(&("emit_log_hook", "entry", "25001")),
+                        eq(&("xact_callback", "ABORT", "")),
+                    ]
+                )
+            }
+        }
+    }
 }

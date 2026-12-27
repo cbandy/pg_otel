@@ -26,4 +26,5 @@ ADRs are located in `docs/decisions/` and follow the [MADR](https://adr.github.i
 - **Process Architecture & Lifecycles**: `docs/postgres/lifecycle.md` details the Postmaster supervisor model, background worker lifecycles, shared-memory startup hooks, latches, and shutdown phases.
 - **Extension Hook Catalog**: `docs/postgres/hooks.md` catalogs all shared-library extension hooks, function signatures, process contexts, chaining conventions, and callback registries.
 - **Query, Transaction & SQL Hook Lifecycles**: `docs/postgres/sql-hooks.md` details query processing, transaction lifecycles, and hook execution ordering across utility, transaction, and DML commands.
+- **Error Lifecycles**: `docs/postgres/errors.md` maps the PostgreSQL error paths and `longjmp` ordering relative to `emit_log_hook` and abort callbacks.
 - **Autovacuum Lifecycles**: `docs/postgres/autovacuum.md` details worker lifecycles, per-table transaction flows, hook availability, and telemetry mechanisms.
