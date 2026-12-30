@@ -22,8 +22,7 @@ mod tests {
             harness.enable_tracing()?;
             verify_that!(harness.client.batch_execute(sql), err(anything()))?;
 
-            let all_spans = harness
-                .collect_spans_until(time::Duration::from_secs(2), |spans, _| !spans.is_empty());
+            let all_spans = harness.collect_spans();
 
             verify_that!(
                 all_spans,
@@ -63,7 +62,7 @@ mod tests {
             verify_that!(harness.client.batch_execute(sql), err(anything()))?;
             harness.client.batch_execute("ROLLBACK")?;
 
-            let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+            let all_spans = harness.collect_spans();
 
             let xact_span = all_spans.last().or_fail()?;
             verify_that!(
@@ -123,7 +122,7 @@ mod tests {
         harness.client.batch_execute("INSERT INTO c VALUES (999)")?;
         verify_that!(harness.client.batch_execute("COMMIT"), err(anything()))?;
 
-        let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+        let all_spans = harness.collect_spans();
 
         let xact_span = all_spans.last().or_fail()?;
         verify_that!(
@@ -186,7 +185,7 @@ mod tests {
         )?;
         harness.client.batch_execute("ROLLBACK")?;
 
-        let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+        let all_spans = harness.collect_spans();
 
         let xact_span = all_spans.last().or_fail()?;
         verify_that!(

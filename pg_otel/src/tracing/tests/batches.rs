@@ -13,7 +13,7 @@ mod tests {
         harness.enable_tracing()?;
         harness.client.batch_execute("SELECT 1; SELECT 2")?;
 
-        let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+        let all_spans = harness.collect_spans();
 
         let xact_span = all_spans.last().or_fail()?;
         verify_that!(
@@ -64,7 +64,7 @@ mod tests {
             err(anything())
         )?;
 
-        let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+        let all_spans = harness.collect_spans();
 
         let xact_span = all_spans.last().or_fail()?;
         verify_that!(
@@ -115,7 +115,7 @@ mod tests {
             .client
             .batch_execute("SELECT 1; BEGIN; SELECT 2; COMMIT")?;
 
-        let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+        let all_spans = harness.collect_spans();
 
         let xact_span = all_spans.last().or_fail()?;
         verify_that!(
@@ -163,7 +163,7 @@ mod tests {
         harness.enable_tracing()?;
         harness.client.batch_execute("SELECT 1; COMMIT; SELECT 2")?;
 
-        let all_spans = harness.collect_spans_count(5, time::Duration::from_secs(2));
+        let all_spans = harness.collect_spans();
 
         verify_that!(all_spans, len(eq(5)))?;
         let first_xact = &all_spans[2];
@@ -218,7 +218,7 @@ mod tests {
             "SELECT 1 /* traceparent='00-11111111111111111111111111111111-2222222222222222-01' */; SELECT 2",
         )?;
 
-        let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+        let all_spans = harness.collect_spans();
 
         let xact_span = all_spans.last().or_fail()?;
         verify_that!(
