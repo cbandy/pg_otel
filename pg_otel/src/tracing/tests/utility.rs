@@ -15,7 +15,7 @@ mod tests {
             .client
             .batch_execute("CREATE TEMP TABLE t1 (id int)")?;
 
-        let all_spans = harness.collect_spans(time::Duration::from_secs(1));
+        let all_spans = harness.collect_spans();
 
         verify_that!(all_spans, len(eq(1)))?;
         verify_that!(all_spans[0].name, eq("CREATE"))?;
@@ -37,7 +37,7 @@ mod tests {
                 /* traceparent='00-11111111111111111111111111111111-2222222222222222-01' */",
         )?;
 
-        let all_spans = harness.collect_spans(time::Duration::from_secs(1));
+        let all_spans = harness.collect_spans();
 
         verify_that!(all_spans, len(eq(1)))?;
         verify_that!(all_spans[0].name, eq("CREATE"))?;

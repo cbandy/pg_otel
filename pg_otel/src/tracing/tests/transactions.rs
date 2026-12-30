@@ -22,7 +22,7 @@ mod tests {
                 harness.client.batch_execute(sql)?;
             }
 
-            let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+            let all_spans = harness.collect_spans();
 
             let xact_span = all_spans.last().or_fail()?;
             verify_that!(
@@ -72,7 +72,7 @@ mod tests {
                 harness.client.batch_execute(sql)?;
             }
 
-            let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+            let all_spans = harness.collect_spans();
 
             let xact_span = all_spans.last().or_fail()?;
             verify_that!(
@@ -138,7 +138,7 @@ mod tests {
                 harness.client.batch_execute(sql)?;
             }
 
-            let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+            let all_spans = harness.collect_spans();
 
             let xact_span = all_spans.last().or_fail()?;
             verify_that!(
@@ -187,7 +187,7 @@ mod tests {
         )?;
         harness.client.batch_execute("COMMIT")?;
 
-        let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+        let all_spans = harness.collect_spans();
 
         let xact_span = all_spans.last().or_fail()?;
         verify_that!(
@@ -239,7 +239,7 @@ mod tests {
         harness.client.batch_execute("SELECT 2")?;
         harness.client.batch_execute("COMMIT")?;
 
-        let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+        let all_spans = harness.collect_spans();
 
         let xact_span = all_spans.last().or_fail()?;
         verify_that!(
@@ -358,7 +358,7 @@ mod tests {
                 harness.client.batch_execute(sql)?;
             }
 
-            let all_spans = harness.collect_spans_count(4, time::Duration::from_secs(2));
+            let all_spans = harness.collect_spans();
 
             let xact_span = all_spans
                 .iter()
@@ -489,7 +489,7 @@ mod tests {
                 harness.client.batch_execute(sql)?;
             }
 
-            let all_spans = harness.collect_spans_count(3, time::Duration::from_secs(2));
+            let all_spans = harness.collect_spans();
             let xact_span = all_spans
                 .iter()
                 .find(|s| s.name == "TRANSACTION")
@@ -557,7 +557,7 @@ mod tests {
         harness.client.batch_execute("SELECT 2")?;
         harness.client.batch_execute("COMMIT")?;
 
-        let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+        let all_spans = harness.collect_spans();
 
         let xact_span = all_spans.last().or_fail()?;
         verify_that!(
@@ -640,7 +640,7 @@ mod tests {
                 harness.client.batch_execute(sql)?;
             }
 
-            let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+            let all_spans = harness.collect_spans();
 
             let xact_span = all_spans.last().or_fail()?;
             verify_that!(
@@ -735,7 +735,7 @@ mod tests {
                     }
                 }
 
-                let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+                let all_spans = harness.collect_spans();
 
                 let xact_span = all_spans.last().or_fail()?;
                 verify_that!(
@@ -848,7 +848,7 @@ mod tests {
                 harness.client.batch_execute(sql)?;
             }
 
-            let all_spans = harness.collect_transaction_spans(time::Duration::from_secs(2));
+            let all_spans = harness.collect_spans();
 
             let xact_span = all_spans.last().or_fail()?;
             verify_that!(
@@ -900,7 +900,7 @@ mod tests {
         harness.client.batch_execute("SELECT 1")?;
         harness.client.batch_execute("SELECT 2")?;
 
-        let all_spans = harness.collect_spans_count(2, time::Duration::from_secs(2));
+        let all_spans = harness.collect_spans();
         verify_that!(all_spans, len(eq(2)))?;
         verify_that!(all_spans[0].trace_state, eq(""))?;
         verify_that!(all_spans[1].trace_state, eq(""))?;

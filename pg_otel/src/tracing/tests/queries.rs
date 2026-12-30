@@ -13,7 +13,7 @@ mod tests {
         harness.enable_tracing()?;
         harness.simple_query("SELECT 1")?;
 
-        let all_spans = harness.collect_spans(time::Duration::from_secs(1));
+        let all_spans = harness.collect_spans();
 
         verify_that!(all_spans, len(eq(1)))?;
         verify_that!(all_spans[0].name, eq("SELECT"))?;
@@ -32,7 +32,7 @@ mod tests {
         harness.enable_tracing()?;
         harness.simple_query("SELECT 1")?;
 
-        let resource_spans = harness.collect_resource_spans(time::Duration::from_secs(1));
+        let resource_spans = harness.collect_resource_spans();
         verify_that!(resource_spans, len(gt(0)))?;
         let resource = resource_spans[0]
             .resource
@@ -59,7 +59,7 @@ mod tests {
             "SELECT 1 /* traceparent='00-11111111111111111111111111111111-2222222222222222-01',tracestate='rojo=1' */",
         )?;
 
-        let all_spans = harness.collect_spans(time::Duration::from_secs(1));
+        let all_spans = harness.collect_spans();
 
         verify_that!(all_spans, len(eq(1)))?;
         verify_that!(all_spans[0].name, eq("SELECT"))?;
@@ -112,7 +112,7 @@ mod tests {
                 harness.simple_query(sql)?;
             }
 
-            let all_spans = harness.collect_spans_count(2, time::Duration::from_secs(2));
+            let all_spans = harness.collect_spans();
 
             let first_span = all_spans.first().or_fail()?;
             verify_that!(
@@ -165,7 +165,7 @@ mod tests {
                 harness.simple_query(sql)?;
             }
 
-            let all_spans = harness.collect_spans_count(2, time::Duration::from_secs(2));
+            let all_spans = harness.collect_spans();
 
             let first_span = all_spans.first().or_fail()?;
             verify_that!(
@@ -221,7 +221,7 @@ mod tests {
         harness.enable_tracing()?;
         harness.simple_query("SELECT count(*) FROM t_par")?;
 
-        let all_spans = harness.collect_spans_count(2, time::Duration::from_secs(2));
+        let all_spans = harness.collect_spans();
 
         verify_that!(all_spans, len(eq(2)))?;
 
@@ -285,7 +285,7 @@ mod tests {
                 harness.simple_query(sql)?;
             }
 
-            let all_spans = harness.collect_spans_count(2, time::Duration::from_secs(2));
+            let all_spans = harness.collect_spans();
 
             let leader_span = all_spans
                 .iter()
@@ -367,7 +367,7 @@ mod tests {
 
             harness.simple_query("BEGIN; SELECT count(*) FROM t_matrix; COMMIT;")?;
 
-            let spans = harness.collect_spans(time::Duration::from_millis(200));
+            let spans = harness.collect_spans();
 
             let txn_count = spans.iter().filter(|s| s.name == "TRANSACTION").count();
             let leader_count = spans
@@ -398,7 +398,7 @@ mod tests {
             "SELECT 1 /* traceparent='00-11111111111111111111111111111111-2222222222222222-01' */;",
         )?;
 
-        let spans = harness.collect_spans(time::Duration::from_millis(100));
+        let spans = harness.collect_spans();
         verify_that!(spans, len(eq(1)))?;
         let span = &spans[0];
         verify_that!(span.trace_id, not(eq(&vec![0x11u8; 16])))?;
@@ -415,7 +415,7 @@ mod tests {
             "DO $$ BEGIN RAISE WARNING 'warning without trace export'; END $$ /* traceparent='00-11111111111111111111111111111111-2222222222222222-01' */;",
         )?;
 
-        let logs = harness.collect_logs_count(1, time::Duration::from_secs(2));
+        let logs = harness.collect_logs();
         let warning_log = logs
             .iter()
             .find(|l| l.severity_text == "WARNING")
@@ -424,7 +424,7 @@ mod tests {
         verify_that!(warning_log.span_id, eq(&vec![0x22u8; 8]))?;
 
         // Verify no trace spans were emitted
-        let spans = harness.collect_spans(time::Duration::from_millis(100));
+        let spans = harness.collect_spans();
         verify_that!(spans, is_empty())
     }
 }

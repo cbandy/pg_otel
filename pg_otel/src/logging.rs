@@ -171,34 +171,34 @@ mod tests {
     use crate::otlp::*;
     use googletest::prelude::*;
     use prost::Message;
-    use std::{thread, time};
 
     #[pgrx::pg_test]
     fn e2e_otlp_export() {
         crate::acquire_test_lock();
 
-        // setup: clear the mock collector
-        let endpoint = crate::config::otlp_endpoint().join("/test/logs").unwrap();
-        reqwest::blocking::get(endpoint.clone()).unwrap();
+        let endpoint = crate::config::otlp_endpoint();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(crate::config::otlp_timeout())
+            .build()
+            .unwrap();
+
+        // setup: flush and clear the mock collector
+        let setup_marker = format!("log-setup-{}", std::process::id());
+        crate::exporter::send_log_fence(&setup_marker);
+        let url = endpoint
+            .join(&format!("/test/logs/{setup_marker}"))
+            .unwrap();
+        client.get(url).send().unwrap();
 
         pgrx::Spi::run("SET LOCAL otel.export_logs = on").unwrap();
         pgrx::warning!("integration test log record message");
 
-        let start = time::Instant::now();
-        let mut data = Vec::new();
-        let mut done = false;
+        let marker = format!("log-{}", std::process::id());
+        crate::exporter::send_log_fence(&marker);
 
-        // retrieve records from the collector with timeout
-        while !done && start.elapsed() < time::Duration::from_secs(1) {
-            thread::sleep(time::Duration::from_millis(50));
-
-            let body = reqwest::blocking::get(endpoint.clone())
-                .unwrap()
-                .bytes()
-                .unwrap();
-            done = body.is_empty() && !data.is_empty();
-            data.extend(LogsData::decode(body).unwrap().resource_logs);
-        }
+        let url = endpoint.join(&format!("/test/logs/{marker}")).unwrap();
+        let body = client.get(url).send().unwrap().bytes().unwrap();
+        let data = LogsData::decode(body).unwrap().resource_logs;
 
         assert_that!(
             data,

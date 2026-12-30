@@ -210,6 +210,41 @@ pub extern "C-unwind" fn exporter_main(_arg: pg_sys::Datum) {
     pgrx::log!("{} stopped", BackgroundWorker::get_name());
 }
 
+#[cfg(any(test, feature = "pg_test"))]
+const TEST_FENCE_NAME: &str = "pg_otel.test.fence";
+
+/// Enqueues a sentinel log record tagged with `marker` directly onto `QUEUE` and wakes the exporter.
+#[cfg(any(test, feature = "pg_test"))]
+pub fn send_log_fence(marker: &str) {
+    use crate::otlp::{KeyValue, KeyValueExt, LogRecord, LogRecordExt};
+
+    let record = LogRecord::build()
+        // Non-zero `time_unix_nano` ensures `Span::decode` rejects this payload.
+        .time_unix_nano(1)
+        .attribute(KeyValue::new_string(TEST_FENCE_NAME, marker))
+        .finish();
+
+    let mut buffer = crate::BytesMut::new();
+    prost::Message::encode(&record, &mut buffer).expect("failed to encode test log fence");
+    send_one(&buffer);
+}
+
+/// Enqueues a sentinel span tagged with `marker` directly onto `QUEUE` and wakes the exporter.
+#[cfg(any(test, feature = "pg_test"))]
+pub fn send_trace_fence(marker: &str) {
+    use crate::otlp::{KeyValue, KeyValueExt, Span, SpanExt};
+
+    let span = Span::build()
+        // Non-zero `trace_id` ensures `LogRecord::decode` rejects this payload.
+        .trace_id(vec![0xff; 16])
+        .attribute(KeyValue::new_string(TEST_FENCE_NAME, marker))
+        .finish();
+
+    let mut buffer = crate::BytesMut::new();
+    prost::Message::encode(&span, &mut buffer).expect("failed to encode test trace fence");
+    send_one(&buffer);
+}
+
 #[cfg(test)]
 pub mod tests {
     use prost::Message;
@@ -243,10 +278,74 @@ pub mod tests {
         bound
     });
 
+    trait Drain {
+        type Out;
+
+        fn drain_to(&mut self, marker: &str) -> Option<Self::Out>;
+        fn has_fence(attrs: &[crate::otlp::KeyValue], marker: &str) -> bool {
+            use opentelemetry_proto::tonic::common::v1::any_value::Value;
+
+            attrs.iter().any(|kv| {
+                kv.key == super::TEST_FENCE_NAME
+                    && matches!(
+                        kv.value.as_ref().and_then(|v| v.value.as_ref()),
+                        Some(Value::StringValue(s)) if s == marker
+                    )
+            })
+        }
+    }
+
+    impl Drain for Vec<crate::otlp::ResourceLogs> {
+        type Out = crate::otlp::LogsData;
+
+        fn drain_to(&mut self, marker: &str) -> Option<Self::Out> {
+            use crate::otlp::LogsDataExt;
+
+            let fence = self.iter().position(|r| {
+                r.scope_logs.iter().any(|s| {
+                    s.log_records
+                        .iter()
+                        .any(|v| Self::has_fence(&v.attributes, marker))
+                })
+            })?;
+
+            let mut out: Vec<_> = self.drain(..=fence).collect();
+            for s in &mut out[fence].scope_logs {
+                s.log_records
+                    .retain(|v| !Self::has_fence(&v.attributes, marker));
+            }
+            Some(Self::Out::new(out))
+        }
+    }
+
+    impl Drain for Vec<crate::otlp::ResourceSpans> {
+        type Out = crate::otlp::TracesData;
+
+        fn drain_to(&mut self, marker: &str) -> Option<Self::Out> {
+            use crate::otlp::TracesDataExt;
+
+            let fence = self.iter().position(|r| {
+                r.scope_spans.iter().any(|s| {
+                    s.spans
+                        .iter()
+                        .any(|v| Self::has_fence(&v.attributes, marker))
+                })
+            })?;
+
+            let mut out: Vec<_> = self.drain(..=fence).collect();
+            for s in &mut out[fence].scope_spans {
+                s.spans.retain(|v| !Self::has_fence(&v.attributes, marker));
+            }
+            Some(Self::Out::new(out))
+        }
+    }
+
     #[derive(Default)]
     struct OTLP {
         logs: Vec<crate::otlp::ResourceLogs>,
         traces: Vec<crate::otlp::ResourceSpans>,
+        waiter_logs: Option<(String, Request)>,
+        waiter_traces: Option<(String, Request)>,
     }
 
     impl OTLP {
@@ -256,19 +355,16 @@ pub mod tests {
                 (Method::Post, "/v1/logs") => self.handle_otlp_logs(request),
                 (Method::Post, "/v1/traces") => self.handle_otlp_traces(request),
 
-                // Returns some or all of a requested signal; "/test/{signal}[/{count}]"
+                // Returns all items of a requested signal once the matching fence marker arrives;
+                // "/test/{signal}/{marker}"
                 (Method::Get, url) if url.starts_with("/test/") => {
                     let path = url.strip_prefix("/test/").unwrap();
-                    let (signal, count) = path.split_once('/').unwrap_or((path, ""));
-                    let (signal, count) = (signal.to_owned(), Self::number(Some(count)));
-                    self.handle_test(request, signal, count);
+                    let (signal, marker) = path.split_once('/').unwrap_or((path, ""));
+                    let (signal, marker) = (signal.to_owned(), marker.to_owned());
+                    self.handle_test(request, signal, marker);
                 }
                 _ => self.reject(request, None),
             }
-        }
-
-        fn number(s: Option<&str>) -> Option<usize> {
-            s.map(str::as_bytes).and_then(atoi::atoi)
         }
 
         fn handle_otlp_logs(&mut self, mut request: Request) {
@@ -281,6 +377,14 @@ pub mod tests {
                 Ok(export) => {
                     self.logs.extend(export.resource_logs);
                     let _ = request.respond(Response::empty(200));
+
+                    if let Some((marker, _)) = &self.waiter_logs
+                        && let Some(drained) = self.logs.drain_to(marker)
+                        && let Some((_, waiter)) = self.waiter_logs.take()
+                    {
+                        let body = prost::Message::encode_to_vec(&drained);
+                        Self::respond_proto(waiter, body);
+                    }
                 }
             }
         }
@@ -295,27 +399,41 @@ pub mod tests {
                 Ok(export) => {
                     self.traces.extend(export.resource_spans);
                     let _ = request.respond(Response::empty(200));
+
+                    if let Some((marker, _)) = &self.waiter_traces
+                        && let Some(drained) = self.traces.drain_to(marker)
+                        && let Some((_, waiter)) = self.waiter_traces.take()
+                    {
+                        let body = prost::Message::encode_to_vec(&drained);
+                        Self::respond_proto(waiter, body);
+                    }
                 }
             }
         }
 
-        fn handle_test(&mut self, request: Request, signal: String, count: Option<usize>) {
-            use crate::otlp::*;
+        fn handle_test(&mut self, request: Request, signal: String, marker: String) {
+            match signal.as_str() {
+                "logs" if !marker.is_empty() => {
+                    if let Some(drained) = self.logs.drain_to(&marker) {
+                        let body = prost::Message::encode_to_vec(&drained);
+                        Self::respond_proto(request, body);
+                    } else {
+                        self.waiter_logs = Some((marker, request));
+                    }
+                }
+                "traces" if !marker.is_empty() => {
+                    if let Some(drained) = self.traces.drain_to(&marker) {
+                        let body = prost::Message::encode_to_vec(&drained);
+                        Self::respond_proto(request, body);
+                    } else {
+                        self.waiter_traces = Some((marker, request));
+                    }
+                }
+                _ => self.reject(request, None),
+            }
+        }
 
-            let body = match signal.as_str() {
-                "logs" => {
-                    let n = count.map_or(self.logs.len(), |n| n.min(self.logs.len()));
-                    prost::Message::encode_to_vec(&LogsData::new(self.logs.drain(..n)))
-                }
-                "traces" => {
-                    let n = count.map_or(self.traces.len(), |n| n.min(self.traces.len()));
-                    prost::Message::encode_to_vec(&TracesData::new(self.traces.drain(..n)))
-                }
-                _ => {
-                    return self.reject(request, None);
-                }
-            };
-
+        fn respond_proto(request: Request, body: Vec<u8>) {
             let proto: Header = "Content-Type: application/x-protobuf".parse().unwrap();
             let _ = request.respond(
                 Response::empty(200)

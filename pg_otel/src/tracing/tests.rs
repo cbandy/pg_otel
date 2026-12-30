@@ -9,7 +9,6 @@ mod utility;
 
 use postgres::SimpleQueryMessage;
 use prost::Message;
-use std::{thread, time};
 use url::Url as URL;
 
 use crate::otlp::*;
@@ -33,16 +32,16 @@ impl TracingHarness {
         })
     }
 
-    /// Drains any residual telemetry for the specified signals from the mock collector
+    /// Drains any residual telemetry for the specified signals from the queue and mock collector
     /// and sets `otel.export_traces` and/or `otel.export_logs`.
     fn enable_telemetry(&mut self, signals: &str) -> Result<(), postgres::Error> {
         let mut sql = String::new();
         if signals.contains("trace") || signals.contains("span") {
-            let _ = reqwest::blocking::get(self.traces.clone());
+            let _ = self.collect_spans();
             sql.push_str("SET otel.export_traces = on; ");
         }
         if signals.contains("log") {
-            let _ = reqwest::blocking::get(self.logs.clone());
+            let _ = self.collect_logs();
             sql.push_str("SET otel.export_logs = on; ");
         }
         self.client.batch_execute(&sql)
@@ -62,112 +61,83 @@ impl TracingHarness {
         self.client.simple_query(query)
     }
 
-    fn collect_logs_until<F>(&self, timeout: time::Duration, mut condition: F) -> Vec<LogRecord>
-    where
-        F: FnMut(&[LogRecord], bool) -> bool,
-    {
-        let start = time::Instant::now();
-        let mut data = Vec::new();
-        let mut done = false;
+    fn next_fence_marker() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_FENCE: AtomicU64 = AtomicU64::new(1);
 
-        while !done && start.elapsed() < timeout {
-            thread::sleep(time::Duration::from_millis(50));
+        format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT_FENCE.fetch_add(1, Ordering::Relaxed)
+        )
+    }
 
-            if let Ok(response) = reqwest::blocking::get(self.logs.clone())
-                && let Ok(body) = response.bytes()
-            {
-                let is_empty = body.is_empty();
-                if let Ok(decoded) = LogsData::decode(body) {
-                    data.extend(decoded.resource_logs);
-                }
+    fn fetch_fenced(&self, base: &URL, marker: &str) -> crate::BytesMut {
+        let url = base.join(&format!("{}/{marker}", base.path())).unwrap();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(crate::config::otlp_timeout())
+            .build()
+            .expect("failed to build HTTP client");
 
-                let logs: Vec<LogRecord> = data
-                    .iter()
-                    .flat_map(|rl| &rl.scope_logs)
-                    .flat_map(|sl| &sl.log_records)
-                    .cloned()
-                    .collect();
+        let response = client
+            .get(url)
+            .send()
+            .expect("timed out waiting for test fence");
+        let body = response.bytes().expect("failed to read test response");
+        crate::BytesMut::from(body.as_ref())
+    }
 
-                done = condition(&logs, is_empty);
-            }
-        }
+    /// Synchronizes with the client backend before sending a fence.
+    ///
+    /// PostgreSQL flushes `ErrorResponse` inside `EmitErrorReport()` *before* calling
+    /// `AbortCurrentTransaction()` (which invokes `xact_callback(XACT_EVENT_ABORT)`), and
+    /// `postgres::Client` returns `Err` on `ErrorResponse` without waiting for `ReadyForQuery`.
+    /// An empty simple query forces the backend to finish abort recovery first while emitting no
+    /// spans or logs.
+    fn sync_client(&mut self) {
+        self.client
+            .simple_query("")
+            .expect("failed to synchronize test client");
+    }
 
-        data.into_iter()
+    /// Enqueues a log fence directly onto the shared-memory queue and waits until the mock
+    /// collector delivers all log records up to (and excluding) that fence.
+    fn collect_logs(&mut self) -> Vec<LogRecord> {
+        self.sync_client();
+        let marker = Self::next_fence_marker();
+        crate::exporter::send_log_fence(&marker);
+
+        let body = self.fetch_fenced(&self.logs, &marker);
+        let decoded = LogsData::decode(body).expect("failed to decode LogsData");
+
+        decoded
+            .resource_logs
+            .into_iter()
             .flat_map(|rl| rl.scope_logs)
             .flat_map(|sl| sl.log_records)
             .collect()
     }
 
-    fn collect_logs_count(&self, count: usize, timeout: time::Duration) -> Vec<LogRecord> {
-        self.collect_logs_until(timeout, |logs, _| logs.len() >= count)
+    /// Enqueues a trace fence directly onto the shared-memory queue and waits until the mock
+    /// collector delivers all resource spans up to (and excluding) that fence.
+    fn collect_resource_spans(&mut self) -> Vec<ResourceSpans> {
+        self.sync_client();
+        let marker = Self::next_fence_marker();
+        crate::exporter::send_trace_fence(&marker);
+
+        let body = self.fetch_fenced(&self.traces, &marker);
+        TracesData::decode(body)
+            .expect("failed to decode TracesData")
+            .resource_spans
     }
 
-    fn collect_spans_until<F>(&self, timeout: time::Duration, mut condition: F) -> Vec<Span>
-    where
-        F: FnMut(&[Span], bool) -> bool,
-    {
-        let start = time::Instant::now();
-        let mut data = Vec::new();
-        let mut done = false;
-
-        while !done && start.elapsed() < timeout {
-            thread::sleep(time::Duration::from_millis(50));
-
-            if let Ok(response) = reqwest::blocking::get(self.traces.clone())
-                && let Ok(body) = response.bytes()
-            {
-                let is_empty = body.is_empty();
-                if let Ok(decoded) = TracesData::decode(body) {
-                    data.extend(decoded.resource_spans);
-                }
-
-                let spans: Vec<Span> = data
-                    .iter()
-                    .flat_map(|rs| &rs.scope_spans)
-                    .flat_map(|ss| &ss.spans)
-                    .cloned()
-                    .collect();
-
-                done = condition(&spans, is_empty);
-            }
-        }
-
-        data.into_iter()
+    /// Enqueues a trace fence directly onto the shared-memory queue and waits until the mock
+    /// collector delivers all spans up to (and excluding) that fence.
+    fn collect_spans(&mut self) -> Vec<Span> {
+        self.collect_resource_spans()
+            .into_iter()
             .flat_map(|rs| rs.scope_spans)
             .flat_map(|ss| ss.spans)
             .collect()
-    }
-
-    fn collect_spans(&self, timeout: time::Duration) -> Vec<Span> {
-        self.collect_spans_until(timeout, |spans, is_empty| is_empty && !spans.is_empty())
-    }
-
-    fn collect_spans_count(&self, count: usize, timeout: time::Duration) -> Vec<Span> {
-        self.collect_spans_until(timeout, |spans, _| spans.len() >= count)
-    }
-
-    fn collect_transaction_spans(&self, timeout: time::Duration) -> Vec<Span> {
-        self.collect_spans_until(timeout, |spans, _| {
-            spans.iter().any(|s| s.name == "TRANSACTION")
-        })
-    }
-
-    fn collect_resource_spans(&self, timeout: time::Duration) -> Vec<ResourceSpans> {
-        let start = time::Instant::now();
-        let mut data = Vec::new();
-
-        while start.elapsed() < timeout {
-            thread::sleep(time::Duration::from_millis(50));
-
-            if let Ok(response) = reqwest::blocking::get(self.traces.clone())
-                && let Ok(body) = response.bytes()
-                && !body.is_empty()
-                && let Ok(decoded) = TracesData::decode(body)
-            {
-                data.extend(decoded.resource_spans);
-                break;
-            }
-        }
-        data
     }
 }

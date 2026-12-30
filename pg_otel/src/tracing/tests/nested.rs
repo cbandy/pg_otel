@@ -23,7 +23,7 @@ mod tests {
         harness.enable_tracing()?;
         harness.simple_query("CALL test_proc_default();")?;
 
-        let all_spans = harness.collect_spans(time::Duration::from_secs(1));
+        let all_spans = harness.collect_spans();
 
         verify_that!(all_spans, len(eq(1)))?;
         verify_that!(all_spans[0].name, eq("CALL"))?;
@@ -49,7 +49,7 @@ mod tests {
         harness.simple_query("SET otel.trace_nested_statements = 10")?;
         harness.simple_query("CALL test_proc_opt_in()")?;
 
-        let all_spans = harness.collect_spans_count(3, time::Duration::from_secs(1));
+        let all_spans = harness.collect_spans();
 
         verify_that!(all_spans, len(eq(3)))?;
 
@@ -89,7 +89,7 @@ mod tests {
         // Caller has default otel.trace_nested_statements = 0
         harness.simple_query("CALL test_proc_governed();")?;
 
-        let all_spans = harness.collect_spans(time::Duration::from_secs(1));
+        let all_spans = harness.collect_spans();
 
         verify_that!(all_spans, len(eq(1)))?;
         verify_that!(all_spans[0].name, eq("CALL"))?;
@@ -116,7 +116,7 @@ mod tests {
         harness.simple_query("CALL test_proc_kill_switch()")?;
         harness.simple_query("SET otel.max_nested_statements = 50")?;
 
-        let all_spans = harness.collect_spans(time::Duration::from_secs(1));
+        let all_spans = harness.collect_spans();
 
         verify_that!(all_spans, len(eq(1)))?;
         verify_that!(all_spans[0].name, eq("CALL"))?;
@@ -140,7 +140,7 @@ mod tests {
             $$;",
         )?;
 
-        let all_spans = harness.collect_spans_count(4, time::Duration::from_secs(1));
+        let all_spans = harness.collect_spans();
 
         verify_that!(all_spans, len(eq(4)))?;
 
@@ -188,7 +188,7 @@ mod tests {
         harness.simple_query("SET otel.trace_nested_statements = 10")?;
         harness.simple_query("CALL outer_proc()")?;
 
-        let all_spans = harness.collect_spans_count(4, time::Duration::from_secs(1));
+        let all_spans = harness.collect_spans();
 
         // Expected spans:
         // 1. CALL outer_proc() [Server]
@@ -241,7 +241,7 @@ mod tests {
         harness.simple_query("SET otel.trace_nested_statements = 5")?;
         harness.simple_query("INSERT INTO main_table VALUES (42)")?;
 
-        let all_spans = harness.collect_spans_count(2, time::Duration::from_secs(1));
+        let all_spans = harness.collect_spans();
 
         verify_that!(all_spans, len(eq(2)))?;
 
@@ -281,12 +281,12 @@ mod tests {
         harness.simple_query("SET otel.trace_nested_statements = 5")?;
         harness.simple_query("CALL proc_with_notice()")?;
 
-        let all_spans = harness.collect_spans_count(1, time::Duration::from_secs(1));
+        let all_spans = harness.collect_spans();
         verify_that!(all_spans, len(eq(1)))?;
         let proc_span = &all_spans[0];
         verify_that!(proc_span.name, eq("CALL"))?;
 
-        let logs = harness.collect_logs_count(1, time::Duration::from_secs(1));
+        let logs = harness.collect_logs();
         verify_that!(logs, len(eq(1)))?;
         let notice_log = &logs[0];
 
@@ -331,7 +331,7 @@ mod tests {
             "CALL proc_parallel() /* traceparent='00-11111111111111111111111111111111-2222222222222222-01',tracestate='rojo=1' */",
         )?;
 
-        let all_spans = harness.collect_spans_count(3, time::Duration::from_secs(2));
+        let all_spans = harness.collect_spans();
         verify_that!(all_spans, len(eq(3)))?;
 
         let call_span = all_spans.iter().find(|s| s.name == "CALL").or_fail()?;
@@ -381,7 +381,7 @@ mod tests {
             "CALL proc_parallel() /* traceparent='00-33333333333333333333333333333333-4444444444444444-01',tracestate='congo=2' */",
         )?;
 
-        let all_spans = harness.collect_spans_count(2, time::Duration::from_secs(2));
+        let all_spans = harness.collect_spans();
         verify_that!(all_spans, len(eq(2)))?;
 
         let call_span = all_spans.iter().find(|s| s.name == "CALL").or_fail()?;
@@ -444,7 +444,7 @@ mod tests {
             "ALTER PROCEDURE proc_comment_override() SET otel.tracestate = 'congo=2'",
         ] {
             verify_that!(harness.simple_query(alter_sql), err(anything()))?;
-            let spans = harness.collect_spans_count(1, time::Duration::from_secs(1));
+            let spans = harness.collect_spans();
             verify_that!(
                 spans,
                 elements_are![matches_pattern!(Span {
@@ -469,7 +469,7 @@ mod tests {
             verify_that!(harness.simple_query(call_sql), err(anything()))?;
             harness.simple_query("SELECT 1")?;
 
-            let spans = harness.collect_spans_count(2, time::Duration::from_secs(1));
+            let spans = harness.collect_spans();
             verify_that!(
                 spans,
                 elements_are![
@@ -505,7 +505,7 @@ mod tests {
             "CALL proc_comment_override() /* traceparent='00-11111111111111111111111111111111-2222222222222222-01',tracestate='rojo=1' */",
         )?;
 
-        let spans = harness.collect_spans_count(2, time::Duration::from_secs(1));
+        let spans = harness.collect_spans();
         let call_span = spans.iter().find(|s| s.name == "CALL").or_fail()?;
         verify_that!(
             spans,
