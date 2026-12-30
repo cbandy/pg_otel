@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::shmem::{Queue, QueueSharedMemory};
+use core::ffi::CStr;
 use pgrx::bgworkers::{BackgroundWorker, SignalWakeFlags};
 use pgrx::pg_sys;
 use std::time;
@@ -17,14 +18,30 @@ pub fn initialize_worker() {
 
     pgrx::pg_shmem_init!(QUEUE);
 
-    // Set the "extra" value so hooks know when they are running inside this worker.
     pgrx::bgworkers::BackgroundWorkerBuilder::new("OpenTelemetry exporter")
         .set_start_time(pgrx::bgworkers::BgWorkerStartTime::PostmasterStart)
         .set_restart_time(Some(time::Duration::from_secs(1)))
         .set_function("exporter_main")
         .set_library(crate::PG_OTEL_LIBRARY)
-        .set_extra("E")
         .load();
+}
+
+/// Returns whether the current process is this extension's exporter background worker.
+pub fn is_worker() -> bool {
+    let Some(entry) = (unsafe { pg_sys::MyBgworkerEntry.as_ref() }) else {
+        return false;
+    };
+
+    // Check `bgw_library_name` byte-wise first. These values are from other workers, and the
+    // meaning of other fields are unknown until it matches.
+    if unsafe { CStr::from_ptr(entry.bgw_library_name.as_ptr()) }.to_bytes()
+        != crate::PG_OTEL_LIBRARY.as_bytes()
+    {
+        return false;
+    }
+
+    // No UTF-8 validation needed; compare raw bytes.
+    unsafe { CStr::from_ptr(entry.bgw_function_name.as_ptr()) }.to_bytes() == b"exporter_main"
 }
 
 pub fn send(data: &crate::BytesMut, notify: bool) {

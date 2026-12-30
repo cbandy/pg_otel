@@ -28,7 +28,6 @@
 //! to observe any mutations made downstream.
 
 use crate::PG_OTEL_LIBRARY;
-use pgrx::bgworkers::BackgroundWorker;
 use pgrx::pg_sys;
 use std::{ffi, ptr, time};
 
@@ -72,10 +71,7 @@ pub fn install() {
             }
         };
 
-        let is_worker = unsafe { !pg_sys::MyBgworkerEntry.is_null() };
-        let is_exporter = is_worker && BackgroundWorker::get_extra() == "E";
-
-        if is_exporter {
+        if crate::exporter::is_worker() {
             call_remaining_hooks();
             return;
         }
