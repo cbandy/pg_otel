@@ -9,26 +9,24 @@ mod tests {
 
     #[pgrx::pg_test]
     fn client_authentication_hook_records_connection_status() -> Result<()> {
-        let filename = "client_authentication_hook_records_connection_status";
-        let _client = super::setup_test(filename);
+        super::setup_test!(_client, _);
 
         // ClientAuthentication_hook fires during initial connection setup before session GUC is loaded, writing to default.tsv
         verify_that!(
-            super::read_trace("default"),
+            super::Trace::new("default").read(),
             contains(eq(&("ClientAuthentication_hook", "STATUS_OK")))
         )
     }
 
     #[pgrx::pg_test]
     fn ddl_statement_bypasses_executor() -> Result<()> {
-        let filename = "ddl_statement_bypasses_executor";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("CREATE TEMP TABLE t_seq_ddl (id int)")?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("post_parse_analyze_hook", "start")),
@@ -43,15 +41,14 @@ mod tests {
 
     #[pgrx::pg_test]
     fn create_view_invokes_utility_and_parse_hook() -> Result<()> {
-        let filename = "create_view_invokes_utility_and_parse_hook";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("CREATE TEMP VIEW v_seq AS SELECT 1")?;
 
         // View: inner post_parse_analyze for definition query; no planner; no executor
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 // CREATE VIEW
@@ -71,9 +68,8 @@ mod tests {
     // NOTE: REFRESH MATERIALIZED VIEW and CREATE TABLE AS are very similar; utility + parser + executor.
     #[pgrx::pg_test]
     fn create_materialized_view_utility_with_executor_pipeline() -> Result<()> {
-        let filename = "create_materialized_view_utility_with_executor_pipeline";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("CREATE MATERIALIZED VIEW mv_seq AS SELECT 1")?;
 
@@ -126,16 +122,15 @@ mod tests {
             ("xact_callback", "COMMIT"),
         ]);
 
-        verify_that!(super::read_trace(filename), container_eq(expected))
+        verify_that!(trace.read(), container_eq(expected))
     }
 
     #[pgrx::pg_test]
     fn copy_from_stdin_bypasses_executor() -> Result<()> {
-        let filename = "copy_from_stdin_bypasses_executor";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query("CREATE TEMP TABLE t_cp (id int);")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         let mut writer = client.copy_in("COPY t_cp FROM STDIN")?;
         writer.write_all(b"1\n2\n3\n")?;
@@ -143,7 +138,7 @@ mod tests {
 
         // Copy: no planner; no executor run
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 // Parse ('P') message
                 eq(&("post_parse_analyze_hook", "start")),
@@ -164,15 +159,14 @@ mod tests {
 
     #[pgrx::pg_test]
     fn do_block_executes_spi_inside_utility() -> Result<()> {
-        let filename = "do_block_executes_spi_inside_utility";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("DO $$ BEGIN PERFORM 1; END $$")?;
 
         // Do block: ProcessUtility for outer, SPI for inner
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 // DO

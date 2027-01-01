@@ -38,8 +38,9 @@ mod tests {
     /// Filters trace lines to hooks relevant to `pg_otel` and projects
     /// `(hook, phase, tx_flags)` from `IsTransactionState()`, `IsTransactionBlock()`,
     /// `IsAbortedTransactionBlockState()`, and `IsSubTransaction()`.
-    fn tx_lifecycle(filename: &str) -> Vec<(&'static str, &'static str, &'static str)> {
-        super::read_trace_rows(filename)
+    fn tx_lifecycle(trace: &super::Trace) -> Vec<(&'static str, &'static str, &'static str)> {
+        trace
+            .read_rows()
             .into_iter()
             .filter_map(|row| {
                 matches!(
@@ -66,14 +67,13 @@ mod tests {
 
     #[pgrx::pg_test]
     fn autocommit_is_not_transaction_block() -> Result<()> {
-        let filename = "tx_state_autocommit_is_not_transaction_block";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1")?;
 
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("ExecutorStart_hook", "start", "state")),
@@ -92,16 +92,15 @@ mod tests {
 
     #[pgrx::pg_test]
     fn explicit_transaction_commit() -> Result<()> {
-        let filename = "tx_state_explicit_transaction_commit";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("BEGIN")?;
         client.simple_query("SELECT 1")?;
         client.simple_query("COMMIT")?;
 
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // BEGIN flips IsTransactionBlock() from false to true during ProcessUtility.
                 eq(&("emit_log_hook", "entry", "state")),
@@ -129,16 +128,15 @@ mod tests {
 
     #[pgrx::pg_test]
     fn explicit_transaction_rollback() -> Result<()> {
-        let filename = "tx_state_explicit_transaction_rollback";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("BEGIN")?;
         client.simple_query("SELECT 1")?;
         client.simple_query("ROLLBACK")?;
 
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // BEGIN
                 eq(&("emit_log_hook", "entry", "state")),
@@ -165,14 +163,13 @@ mod tests {
 
     #[pgrx::pg_test]
     fn batch_has_implicit_transaction_block() -> Result<()> {
-        let filename = "tx_state_batch_has_implicit_transaction_block";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1; SELECT 2")?;
 
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // LOG: statement runs before BeginImplicitTransactionBlock().
                 eq(&("emit_log_hook", "entry", "state")),
@@ -203,14 +200,13 @@ mod tests {
 
     #[pgrx::pg_test]
     fn batch_with_begin_and_commit() -> Result<()> {
-        let filename = "tx_state_batch_with_begin_and_commit";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("BEGIN; SELECT 1; COMMIT")?;
 
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")),
                 // BEGIN inside a batch already enters with TBLOCK_IMPLICIT_INPROGRESS (block=true).
@@ -232,11 +228,11 @@ mod tests {
             ]
         )?;
 
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT 1; COMMIT; SELECT 2")?;
 
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")),
                 // SELECT 1 runs inside implicit transaction block.
@@ -271,15 +267,14 @@ mod tests {
 
     #[pgrx::pg_test]
     fn error_abort_states() -> Result<()> {
-        let filename = "tx_state_error_abort_states";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // Autocommit planning error: block=false throughout.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
         client.check_connection()?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("emit_log_hook", "entry", "state")), // ERROR: division by zero
@@ -288,14 +283,14 @@ mod tests {
         )?;
 
         // Batch syntax error: fails before BeginImplicitTransactionBlock().
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("SELECT 1; blah; SELECT 2"),
             err(anything())
         );
         client.check_connection()?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")), // ERROR: syntax error
                 eq(&("xact_callback", "ABORT", "")),
@@ -304,14 +299,14 @@ mod tests {
 
         // Batch parse-analysis error first: fails after BeginImplicitTransactionBlock(),
         // before any execution hook runs.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("SELECT * FROM non_existent_table; SELECT 2"),
             err(anything())
         );
         client.check_connection()?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")), // LOG: statement
                 eq(&("emit_log_hook", "entry", "state block")), // ERROR: relation does not exist
@@ -321,14 +316,14 @@ mod tests {
 
         // Batch planning error first: fails after BeginImplicitTransactionBlock(),
         // before any execution hook runs.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("SELECT 1 / 0; SELECT 2"),
             err(anything())
         );
         client.check_connection()?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")), // LOG: statement
                 eq(&("emit_log_hook", "entry", "state block")), // ERROR: division by zero
@@ -338,14 +333,14 @@ mod tests {
 
         // Batch with leading SET then planning error: SET runs ProcessUtility_hook under
         // TBLOCK_IMPLICIT_INPROGRESS, then SELECT 1 / 0 fails in planning without ExecutorStart_hook.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("SET work_mem = '16MB'; SELECT 1 / 0"),
             err(anything())
         );
         client.check_connection()?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")), // LOG: statement
                 eq(&("ProcessUtility_hook", "start", "state block")),
@@ -356,14 +351,14 @@ mod tests {
         )?;
 
         // Batch planning error second: EndImplicitTransactionBlock() is skipped, so ABORT sees block=true.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("SELECT 1; SELECT 1 / 0; SELECT 2"),
             err(anything())
         );
         client.check_connection()?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("ExecutorStart_hook", "start", "state block")),
@@ -382,12 +377,11 @@ mod tests {
 
     #[pgrx::pg_test]
     fn aborted_explicit_transaction() -> Result<()> {
-        let filename = "tx_state_aborted_explicit_transaction";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         for end_cmd in ["ROLLBACK", "COMMIT"] {
             scoped_trace!("{end_cmd}");
-            super::clear_trace(filename);
+            trace.clear();
 
             client.simple_query("BEGIN")?;
             assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
@@ -402,7 +396,7 @@ mod tests {
             client.simple_query(end_cmd)?;
 
             verify_that!(
-                tx_lifecycle(filename),
+                tx_lifecycle(&trace),
                 elements_are![
                     // BEGIN
                     eq(&("emit_log_hook", "entry", "state")),
@@ -429,14 +423,13 @@ mod tests {
 
     #[pgrx::pg_test]
     fn deferred_commit_failure() -> Result<()> {
-        let filename = "tx_state_deferred_commit_failure";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE TEMP TABLE p_tx_state (id int PRIMARY KEY); \
              CREATE TEMP TABLE c_tx_state (p_id int REFERENCES p_tx_state(id) DEFERRABLE INITIALLY DEFERRED)",
         )?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query("BEGIN")?;
         client.simple_query("INSERT INTO c_tx_state VALUES (999)")?;
@@ -495,14 +488,14 @@ mod tests {
             ("xact_callback", "ABORT", "block"),
         ]);
 
-        verify_that!(tx_lifecycle(filename), container_eq(expected))?;
+        verify_that!(tx_lifecycle(&trace), container_eq(expected))?;
 
         // Commit-time failure ends the transaction block completely (TBLOCK_DEFAULT),
         // so the next statement executes normally rather than raising 25P02.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT 1")?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("ExecutorStart_hook", "start", "state")),
@@ -521,8 +514,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn commit_and_rollback_with_savepoint_abort() -> Result<()> {
-        let filename = "tx_state_commit_and_rollback_with_savepoint_abort";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // Savepoint error recovery via ROLLBACK TO, followed by COMMIT or ROLLBACK from the
         // recovered subtransaction.
@@ -545,7 +537,7 @@ mod tests {
             ),
         ] {
             scoped_trace!("{end_cmd}");
-            super::clear_trace(filename);
+            trace.clear();
 
             client.simple_query("BEGIN")?;
             client.simple_query("SAVEPOINT s1")?;
@@ -591,7 +583,7 @@ mod tests {
             ];
             expected.extend_from_slice(end_callbacks);
 
-            verify_that!(tx_lifecycle(filename), container_eq(expected))?;
+            verify_that!(tx_lifecycle(&trace), container_eq(expected))?;
         }
 
         // Error after savepoint followed by COMMIT or ROLLBACK of the entire transaction.
@@ -600,7 +592,7 @@ mod tests {
         // and still fires xact_callback(ABORT).
         for end_cmd in ["ROLLBACK", "COMMIT"] {
             scoped_trace!("{end_cmd}");
-            super::clear_trace(filename);
+            trace.clear();
 
             client.simple_query("BEGIN")?;
             client.simple_query("SAVEPOINT s1")?;
@@ -609,7 +601,7 @@ mod tests {
             client.simple_query(end_cmd)?;
 
             verify_that!(
-                tx_lifecycle(filename),
+                tx_lifecycle(&trace),
                 elements_are![
                     // BEGIN
                     eq(&("emit_log_hook", "entry", "state")),
@@ -638,15 +630,14 @@ mod tests {
 
     #[pgrx::pg_test]
     fn nested_savepoint_abort_and_release() -> Result<()> {
-        let filename = "tx_state_nested_savepoint_abort_and_release";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // Nested savepoints: error inside s2 followed by outer ROLLBACK / COMMIT.
         // At ProcessUtility_hook(end), IsSubTransaction() is true while IsTransactionState() is false,
         // then s1 aborts via subxact_callback(ABORT_SUB) before xact_callback(ABORT).
         for end_cmd in ["ROLLBACK", "COMMIT"] {
             scoped_trace!("{end_cmd}");
-            super::clear_trace(filename);
+            trace.clear();
 
             client.simple_query("BEGIN")?;
             client.simple_query("SAVEPOINT s1")?;
@@ -656,7 +647,7 @@ mod tests {
             client.simple_query(end_cmd)?;
 
             verify_that!(
-                tx_lifecycle(filename),
+                tx_lifecycle(&trace),
                 elements_are![
                     // BEGIN
                     eq(&("emit_log_hook", "entry", "state")),
@@ -687,14 +678,14 @@ mod tests {
         }
 
         // RELEASE SAVEPOINT commits the subtransaction and clears IsSubTransaction().
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("SAVEPOINT s1")?;
         client.simple_query("RELEASE SAVEPOINT s1")?;
         client.simple_query("COMMIT")?;
 
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // BEGIN
                 eq(&("emit_log_hook", "entry", "state")),
@@ -723,8 +714,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn deferred_constraint_trigger_runs_after_commit_process_utility() -> Result<()> {
-        let filename = "tx_state_deferred_constraint_trigger";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE TEMP TABLE t_def_src (id int); \
@@ -743,13 +733,13 @@ mod tests {
 
         // Successful COMMIT: deferred trigger runs its inner query after ProcessUtility_hook(end)
         // and before xact_callback(PRE_COMMIT) across all PostgreSQL versions.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("INSERT INTO t_def_src VALUES (1)")?;
         client.simple_query("COMMIT")?;
 
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // BEGIN
                 eq(&("emit_log_hook", "entry", "state")),
@@ -784,14 +774,14 @@ mod tests {
 
         // Failing deferred trigger during COMMIT: aborts after ProcessUtility_hook(end) while
         // IsTransactionBlock() is true, then exits the transaction block (next SELECT runs normally).
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("INSERT INTO t_def_src VALUES (0)")?;
         assert_that!(client.simple_query("COMMIT"), err(anything()));
         client.check_connection()?;
 
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // BEGIN
                 eq(&("emit_log_hook", "entry", "state")),
@@ -816,10 +806,10 @@ mod tests {
             ]
         )?;
 
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT 1")?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("ExecutorStart_hook", "start", "state")),
@@ -838,13 +828,12 @@ mod tests {
 
     #[pgrx::pg_test]
     fn batch_set_then_commit_or_rollback() -> Result<()> {
-        let filename = "tx_state_batch_set_then_commit_or_rollback";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SET work_mem = '16MB'; COMMIT")?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")),
                 // SET runs under implicit transaction block.
@@ -859,10 +848,10 @@ mod tests {
             ]
         )?;
 
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SET work_mem = '16MB'; ROLLBACK")?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")),
                 // SET runs under implicit transaction block.
@@ -880,9 +869,10 @@ mod tests {
     /// Projects `emit_log_hook`, `xact_callback`, and `subxact_callback` events into
     /// `(hook, phase, tx_flags, is_error_elevel, sqlstate)`.
     fn emit_log_events(
-        filename: &str,
+        trace: &super::Trace,
     ) -> Vec<(&'static str, &'static str, &'static str, bool, &'static str)> {
-        super::read_trace_rows(filename)
+        trace
+            .read_rows()
             .into_iter()
             .filter_map(|row| {
                 let flags = tx_flags(row.tx_state, row.tx_block, row.tx_aborted, row.tx_sub);
@@ -916,14 +906,13 @@ mod tests {
 
     #[pgrx::pg_test]
     fn emit_log_sqlstate_and_aborted_block_isolation() -> Result<()> {
-        let filename = "tx_state_emit_log_sqlstate_and_aborted_block_isolation";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // Non-error log and warning records carry elevel < PGERROR and specific SQLSTATEs.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("COMMIT")?;
         verify_that!(
-            emit_log_events(filename),
+            emit_log_events(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state", false, "00000")), // LOG: statement
                 eq(&("emit_log_hook", "entry", "state", false, "25P01")), // WARNING: no transaction in progress
@@ -935,7 +924,7 @@ mod tests {
         // An error in an active transaction emits ERROR before xact_callback(ABORT),
         // then subsequent rejected commands (DML, syntax error, utility, extended query)
         // observe aborted=true and trigger no abort callbacks.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
         client.check_connection()?;
@@ -950,7 +939,7 @@ mod tests {
         client.simple_query("ROLLBACK")?;
 
         verify_that!(
-            emit_log_events(filename),
+            emit_log_events(&trace),
             elements_are![
                 // BEGIN
                 eq(&("emit_log_hook", "entry", "state", false, "00000")),
@@ -976,13 +965,12 @@ mod tests {
 
     #[pgrx::pg_test]
     fn commit_and_rollback_without_transaction() -> Result<()> {
-        let filename = "tx_state_commit_and_rollback_without_transaction";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("COMMIT")?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("ProcessUtility_hook", "start", "state")),
@@ -993,10 +981,10 @@ mod tests {
             ]
         )?;
 
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("ROLLBACK")?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("ProcessUtility_hook", "start", "state")),
@@ -1009,8 +997,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn procedure_and_do_block_commit_and_rollback() -> Result<()> {
-        let filename = "tx_state_procedure_and_do_block_commit_and_rollback";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE OR REPLACE PROCEDURE behavior_tx_ctrl_proc()
@@ -1032,10 +1019,10 @@ mod tests {
 
         // Subcase A: CALL in autocommit (non-atomic) fires xact_callback mid-procedure via SPI_commit/SPI_rollback
         // without nested ProcessUtility_hook calls.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("CALL behavior_tx_ctrl_proc()")?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("ProcessUtility_hook", "start", "state")),
@@ -1102,7 +1089,7 @@ mod tests {
         )?;
 
         // Subcase B: DO block in autocommit follows the same pattern.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query(
             "DO $$
              BEGIN
@@ -1115,7 +1102,7 @@ mod tests {
              $$",
         )?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state")),
                 eq(&("ProcessUtility_hook", "start", "state")),
@@ -1159,7 +1146,7 @@ mod tests {
         )?;
 
         // Subcase C: CALL inside an explicit BEGIN block fails with 2D000 (invalid transaction termination).
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         assert_that!(
             client.simple_query("CALL behavior_tx_ctrl_proc()"),
@@ -1168,7 +1155,7 @@ mod tests {
         client.check_connection()?;
         client.simple_query("ROLLBACK")?;
         verify_that!(
-            emit_log_events(filename),
+            emit_log_events(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state", false, "00000")),
                 eq(&("emit_log_hook", "entry", "state block", false, "00000")),
@@ -1184,11 +1171,10 @@ mod tests {
 
     #[pgrx::pg_test]
     fn commit_and_rollback_and_chain() -> Result<()> {
-        let filename = "tx_state_commit_and_rollback_and_chain";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // Subcase A: Active block chaining via COMMIT AND CHAIN and ROLLBACK AND CHAIN.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("SELECT 1")?;
         client.simple_query("COMMIT AND CHAIN")?;
@@ -1197,7 +1183,7 @@ mod tests {
         client.simple_query("SELECT 3")?;
         client.simple_query("COMMIT")?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // BEGIN
                 eq(&("emit_log_hook", "entry", "state")),
@@ -1254,7 +1240,7 @@ mod tests {
         )?;
 
         // Subcase B: Aborted block chaining via ROLLBACK AND CHAIN and COMMIT AND CHAIN from TBLOCK_ABORT.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
         client.check_connection()?;
@@ -1266,7 +1252,7 @@ mod tests {
         client.simple_query("SELECT 2")?;
         client.simple_query("COMMIT")?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // BEGIN
                 eq(&("emit_log_hook", "entry", "state")),
@@ -1318,13 +1304,13 @@ mod tests {
         )?;
 
         // Subcase C: COMMIT AND CHAIN / ROLLBACK AND CHAIN outside a transaction block error with 25P01.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(client.simple_query("COMMIT AND CHAIN"), err(anything()));
         client.check_connection()?;
         assert_that!(client.simple_query("ROLLBACK AND CHAIN"), err(anything()));
         client.check_connection()?;
         verify_that!(
-            emit_log_events(filename),
+            emit_log_events(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state", false, "00000")),
                 eq(&("emit_log_hook", "entry", "state", true, "25P01")),
@@ -1338,18 +1324,17 @@ mod tests {
 
     #[pgrx::pg_test]
     fn two_phase_commit_prepare_commit_and_rollback_prepared() -> Result<()> {
-        let filename = "tx_state_two_phase_commit_prepare_commit_and_rollback_prepared";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // Subcase A: PREPARE TRANSACTION + COMMIT PREPARED.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("SELECT 1")?;
         client.simple_query("PREPARE TRANSACTION 'behavior_2pc_commit'")?;
         client.simple_query("SELECT 2")?;
         client.simple_query("COMMIT PREPARED 'behavior_2pc_commit'")?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // BEGIN
                 eq(&("emit_log_hook", "entry", "state")),
@@ -1393,13 +1378,13 @@ mod tests {
         )?;
 
         // Subcase B: PREPARE TRANSACTION + ROLLBACK PREPARED.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("SELECT 1")?;
         client.simple_query("PREPARE TRANSACTION 'behavior_2pc_rollback'")?;
         client.simple_query("ROLLBACK PREPARED 'behavior_2pc_rollback'")?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // BEGIN
                 eq(&("emit_log_hook", "entry", "state")),
@@ -1431,13 +1416,13 @@ mod tests {
         )?;
 
         // Subcase C: PREPARE TRANSACTION in an aborted transaction block (TBLOCK_ABORT).
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
         client.check_connection()?;
         client.simple_query("PREPARE TRANSACTION 'behavior_2pc_aborted'")?;
         client.simple_query("SELECT 1")?;
-        let aborted_events = tx_lifecycle(filename);
+        let aborted_events = tx_lifecycle(&trace);
         let aborted_prepared_count: i64 = client
             .query_one(
                 "SELECT count(*)::bigint FROM pg_prepared_xacts WHERE gid = 'behavior_2pc_aborted'",
@@ -1476,9 +1461,9 @@ mod tests {
         )?;
 
         // Subcase D: PREPARE TRANSACTION outside a transaction block (TBLOCK_STARTED).
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("PREPARE TRANSACTION 'behavior_2pc_no_tx'")?;
-        let no_tx_events = emit_log_events(filename);
+        let no_tx_events = emit_log_events(&trace);
         let no_tx_prepared_count: i64 = client
             .query_one(
                 "SELECT count(*)::bigint FROM pg_prepared_xacts WHERE gid = 'behavior_2pc_no_tx'",
@@ -1499,14 +1484,14 @@ mod tests {
         // Subcase E: PREPARE TRANSACTION in a subtransaction-aborted block (TBLOCK_SUBABORT).
         // Unlike TBLOCK_ABORT (TBLOCK_ABORT_END), TBLOCK_SUBABORT_END exits ProcessUtility with
         // `!IsTransactionState() && IsSubTransaction()` and still fires `xact_callback(ABORT)`.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("SAVEPOINT s1")?;
         assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
         client.check_connection()?;
         client.simple_query("PREPARE TRANSACTION 'behavior_2pc_subaborted'")?;
         client.simple_query("SELECT 1")?;
-        let subaborted_events = tx_lifecycle(filename);
+        let subaborted_events = tx_lifecycle(&trace);
         let subaborted_prepared_count: i64 = client
             .query_one(
                 "SELECT count(*)::bigint FROM pg_prepared_xacts WHERE gid = 'behavior_2pc_subaborted'",
@@ -1553,17 +1538,16 @@ mod tests {
 
     #[pgrx::pg_test]
     fn redundant_begin_in_active_transaction_warns_and_stays_in_block() -> Result<()> {
-        let filename = "tx_state_redundant_begin_in_active_transaction_warns_and_stays_in_block";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // Subcase A: BEGIN; BEGIN; SELECT 1; COMMIT; warns (25001) and preserves state block.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("BEGIN")?;
         client.simple_query("SELECT 1")?;
         client.simple_query("COMMIT")?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // First BEGIN
                 eq(&("emit_log_hook", "entry", "state")),
@@ -1593,7 +1577,7 @@ mod tests {
             ]
         )?;
         verify_that!(
-            emit_log_events(filename),
+            emit_log_events(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state", false, "00000")),
                 eq(&("emit_log_hook", "entry", "state block", false, "00000")),
@@ -1606,7 +1590,7 @@ mod tests {
         )?;
 
         // Subcase B: Aborted block BEGIN; SELECT 1 / 0; BEGIN; ROLLBACK; rejects BEGIN with 25P02 without ProcessUtility_hook.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
         client.check_connection()?;
@@ -1614,7 +1598,7 @@ mod tests {
         client.check_connection()?;
         client.simple_query("ROLLBACK")?;
         verify_that!(
-            emit_log_events(filename),
+            emit_log_events(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "state", false, "00000")),
                 eq(&("emit_log_hook", "entry", "state block", false, "00000")),
@@ -1626,7 +1610,7 @@ mod tests {
             ]
         )?;
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // BEGIN
                 eq(&("emit_log_hook", "entry", "state")),
@@ -1649,9 +1633,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn failed_begin_aborts_with_block_true_then_returns_to_default() -> Result<()> {
-        let filename = "tx_state_failed_begin_aborts_with_block_true_then_returns_to_default";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         // `SELECT 1` starts TBLOCK_IMPLICIT_INPROGRESS; then `BEGIN ISOLATION LEVEL SERIALIZABLE`
         // calls `BeginTransactionBlock()` (moving to TBLOCK_BEGIN, IsTransactionBlock() == true)
@@ -1668,7 +1651,7 @@ mod tests {
         client.simple_query("SELECT 42")?;
 
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // Batch entry + SELECT 1 (TBLOCK_IMPLICIT_INPROGRESS makes IsTransactionBlock() == true)
                 eq(&("emit_log_hook", "entry", "state")),
@@ -1703,20 +1686,19 @@ mod tests {
 
     #[pgrx::pg_test]
     fn commit_and_chain_deferred_constraint_failure_does_not_chain() -> Result<()> {
-        let filename = "tx_state_commit_and_chain_deferred_constraint_failure_does_not_chain";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         client.simple_query(
             "CREATE TEMP TABLE t_chain_def (id int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED)",
         )?;
         client.simple_query("BEGIN; INSERT INTO t_chain_def VALUES (1), (1);")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         assert_that!(client.simple_query("COMMIT AND CHAIN"), err(anything()));
         client.check_connection()?;
         client.simple_query("SELECT 1")?;
 
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // COMMIT AND CHAIN sets TBLOCK_END and s->chain = true inside ProcessUtility.
                 eq(&("emit_log_hook", "entry", "state block")),
@@ -1743,26 +1725,26 @@ mod tests {
 
     #[pgrx::pg_test]
     fn internal_transaction_utility_commands_commit_inside_process_utility() -> Result<()> {
-        let filename = "tx_state_internal_transaction_utility_commands";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         client.simple_query("CREATE TABLE t_internal_tx (id int)")?;
 
-        let utility_and_xact = |file: &str| -> Vec<(&'static str, &'static str, &'static str)> {
-            tx_lifecycle(file)
-                .into_iter()
-                .filter(|(hook, _, _)| matches!(*hook, "ProcessUtility_hook" | "xact_callback"))
-                .collect()
-        };
+        let utility_and_xact =
+            |trace: &super::Trace| -> Vec<(&'static str, &'static str, &'static str)> {
+                tx_lifecycle(trace)
+                    .into_iter()
+                    .filter(|(hook, _, _)| matches!(*hook, "ProcessUtility_hook" | "xact_callback"))
+                    .collect()
+            };
 
         // 1. VACUUM commits internal transactions before ProcessUtility_hook("end") returns.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("VACUUM t_internal_tx")?;
-        let vacuum_events = utility_and_xact(filename);
+        let vacuum_events = utility_and_xact(&trace);
 
         // 2. VACUUM ANALYZE commits an additional internal transaction for analyze_rel.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("VACUUM ANALYZE t_internal_tx")?;
-        let vac_analyze_events = utility_and_xact(filename);
+        let vac_analyze_events = utility_and_xact(&trace);
 
         client.simple_query("DROP TABLE t_internal_tx")?;
 
@@ -1799,13 +1781,12 @@ mod tests {
     #[pgrx::pg_test]
     fn rollback_to_missing_savepoint_in_aborted_block_skips_utility_end_and_callbacks() -> Result<()>
     {
-        let filename = "tx_state_rollback_to_missing_savepoint_in_aborted_block_skips_utility_end_and_callbacks";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // Subcase A: `ROLLBACK TO missing` (3B001) inside TBLOCK_ABORT enters ProcessUtility_hook,
         // longjmps out before ProcessUtility_hook(end), emits ERROR 3B001 while aborted=true, and
         // fires neither xact_callback nor subxact_callback before the subsequent ROLLBACK.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
         client.check_connection()?;
@@ -1819,7 +1800,7 @@ mod tests {
         client.simple_query("ROLLBACK")?;
 
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // BEGIN
                 eq(&("emit_log_hook", "entry", "state")),
@@ -1840,7 +1821,7 @@ mod tests {
             ]
         )?;
         verify_that!(
-            emit_log_events(filename),
+            emit_log_events(&trace),
             contains(eq(&(
                 "emit_log_hook",
                 "entry",
@@ -1853,7 +1834,7 @@ mod tests {
         // Subcase B: `ROLLBACK TO missing` (3B001) inside TBLOCK_SUBABORT likewise skips
         // ProcessUtility_hook(end) and abort callbacks, leaving the block in TBLOCK_SUBABORT
         // until `ROLLBACK TO s1` recovers it.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("SAVEPOINT s1")?;
         assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
@@ -1869,7 +1850,7 @@ mod tests {
         client.simple_query("COMMIT")?;
 
         verify_that!(
-            tx_lifecycle(filename),
+            tx_lifecycle(&trace),
             elements_are![
                 // BEGIN
                 eq(&("emit_log_hook", "entry", "state")),
@@ -1904,7 +1885,7 @@ mod tests {
             ]
         )?;
         verify_that!(
-            emit_log_events(filename),
+            emit_log_events(&trace),
             contains(eq(&(
                 "emit_log_hook",
                 "entry",

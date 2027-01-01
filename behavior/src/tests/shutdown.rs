@@ -7,7 +7,7 @@ mod tests {
     use googletest::prelude::*;
     use std::{thread, time};
 
-    fn wait_for_exit_trace(filename: &str, pid: i32) {
+    fn wait_for_exit_trace(trace: &super::Trace, pid: i32) {
         let deadline = time::Instant::now() + time::Duration::from_secs(5);
         while time::Instant::now() < deadline {
             // `pg_stat_activity` is cached for the #[pg_test] transaction; clear it before reading.
@@ -18,7 +18,8 @@ mod tests {
             )
             .expect("pg_stat_activity query")
             .unwrap_or(false);
-            let has_exit = super::read_trace_rows(filename)
+            let has_exit = trace
+                .read_rows()
                 .iter()
                 .any(|row| row.hook == "on_shmem_exit");
             if !still_active && has_exit {
@@ -26,11 +27,14 @@ mod tests {
             }
             thread::sleep(time::Duration::from_millis(10));
         }
-        panic!("timed out waiting for backend pid {pid} exit trace in {filename}");
+        panic!(
+            "timed out waiting for backend pid {pid} exit trace in {}",
+            trace.path().display()
+        );
     }
 
     fn shutdown_events(
-        filename: &str,
+        trace: &super::Trace,
     ) -> Vec<(
         &'static str,
         &'static str,
@@ -39,7 +43,8 @@ mod tests {
         &'static str,
         &'static str,
     )> {
-        super::read_trace_rows(filename)
+        trace
+            .read_rows()
             .into_iter()
             .map(|row| {
                 let extra = match row.hook {
@@ -65,10 +70,9 @@ mod tests {
 
     #[pgrx::pg_test]
     fn fatal_inside_active_utility_runs_exit_callbacks_without_utility_end() -> Result<()> {
-        let filename = "shutdown_fatal_inside_active_utility";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         let pid: i32 = client.query_one("SELECT pg_backend_pid()", &[])?.get(0);
-        super::clear_trace(filename);
+        trace.clear();
 
         assert_that!(
             client.simple_query(
@@ -77,10 +81,10 @@ mod tests {
             err(anything())
         );
         drop(client);
-        wait_for_exit_trace(filename, pid);
+        wait_for_exit_trace(&trace, pid);
 
         verify_that!(
-            shutdown_events(filename),
+            shutdown_events(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "false", "false", "false", "00000")),
                 eq(&(
@@ -162,17 +166,16 @@ mod tests {
 
     #[pgrx::pg_test]
     fn disconnect_in_healthy_transaction_block_aborts_during_shutdown() -> Result<()> {
-        let filename = "shutdown_disconnect_healthy_tx_block";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         let pid: i32 = client.query_one("SELECT pg_backend_pid()", &[])?.get(0);
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query("BEGIN; SELECT 1;")?;
         drop(client);
-        wait_for_exit_trace(filename, pid);
+        wait_for_exit_trace(&trace, pid);
 
         verify_that!(
-            shutdown_events(filename),
+            shutdown_events(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "false", "false", "false", "00000")),
                 // BEGIN
@@ -254,19 +257,18 @@ mod tests {
 
     #[pgrx::pg_test]
     fn disconnect_in_aborted_transaction_block_skips_xact_callback() -> Result<()> {
-        let filename = "shutdown_disconnect_aborted_tx_block";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         let pid: i32 = client.query_one("SELECT pg_backend_pid()", &[])?.get(0);
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query("BEGIN")?;
         assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
         client.check_connection()?;
         drop(client);
-        wait_for_exit_trace(filename, pid);
+        wait_for_exit_trace(&trace, pid);
 
         verify_that!(
-            shutdown_events(filename),
+            shutdown_events(&trace),
             elements_are![
                 // BEGIN
                 eq(&("emit_log_hook", "entry", "false", "false", "false", "00000")),

@@ -7,10 +7,11 @@ mod tests {
     use googletest::prelude::*;
 
     fn guc_events(
-        filename: &str,
+        trace: &super::Trace,
         hooks: &[&str],
     ) -> Vec<(&'static str, &'static str, &'static str)> {
-        super::read_trace_rows(filename)
+        trace
+            .read_rows()
             .into_iter()
             .filter(|row| hooks.contains(&row.hook))
             .filter_map(|row| {
@@ -50,8 +51,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn guc_check_hook_sources_across_runtime_and_persistence_commands() -> Result<()> {
-        let filename = "guc_check_hook_sources_across_runtime_and_persistence_commands";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         let db: String = client.query_one("SELECT current_database()", &[])?.get(0);
 
         // 1. Runtime and persistence commands in session.
@@ -61,7 +61,7 @@ mod tests {
              CREATE FUNCTION fn_guc_alt() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$; \
              CREATE PROCEDURE proc_guc_alt() LANGUAGE sql AS $$ SELECT 1 $$;",
         )?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query("SET behavior.guc_param = 's1'")?;
         client.simple_query("BEGIN; SET LOCAL behavior.guc_param = 's2'; COMMIT")?;
@@ -93,7 +93,7 @@ mod tests {
         );
         client.check_connection()?;
 
-        let checks = guc_events(filename, &["guc_check_hook"]);
+        let checks = guc_events(&trace, &["guc_check_hook"]);
         client.simple_query(
             "DROP PROCEDURE proc_guc_alt(); \
              DROP FUNCTION fn_guc_alt(); \
@@ -124,21 +124,22 @@ mod tests {
         )?;
 
         // 2. Startup option (-c behavior.guc_param=...) arrives with PGC_S_CLIENT.
-        let startup_file = "guc_check_hook_startup_client_source";
-        super::clear_trace(startup_file);
+        let startup = trace.derived("startup");
+        scoped_trace!("startup trace file: {}", startup.path().display());
+        startup.clear();
         let conn_str: String = pgrx::Spi::get_one_with_args(
             "SELECT format('host=%L port=%L user=%L dbname=%L options=%L', \
                     split_part(current_setting('unix_socket_directories'), ',', 1), \
                     current_setting('port'), current_user, current_database(), \
                     format('-c behavior.trace_file=%s.tsv -c behavior.guc_param=from_client', $1))",
-            &[startup_file.into()],
+            &[startup.name().into()],
         )
         .expect("connection string query")
         .expect("connection string");
         let _startup_client = postgres::Client::connect(&conn_str, postgres::NoTls).unwrap();
 
         verify_that!(
-            guc_events(startup_file, &["guc_check_hook"]),
+            guc_events(&startup, &["guc_check_hook"]),
             contains(eq(&(
                 "guc_check_hook",
                 "PGC_S_CLIENT",
@@ -149,9 +150,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn variable_set_stmt_classification_in_process_utility() -> Result<()> {
-        let filename = "variable_set_stmt_classification_in_process_utility";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SET behavior.guc_param = 'v1'")?;
         client.simple_query("BEGIN")?;
@@ -166,7 +166,7 @@ mod tests {
         client.simple_query("RESET ALL")?;
 
         verify_that!(
-            guc_events(filename, &["ProcessUtility_hook", "guc_check_hook"]),
+            guc_events(&trace, &["ProcessUtility_hook", "guc_check_hook"]),
             elements_are![
                 // SET behavior.guc_param = 'v1'
                 eq(&("ProcessUtility_hook", "start", "var_set=true")),
@@ -218,21 +218,20 @@ mod tests {
 
     #[pgrx::pg_test]
     fn at_eoxact_guc_reverts_in_hook_set_config_option_on_abort() -> Result<()> {
-        let filename = "at_eoxact_guc_reverts_in_hook_set_config_option_on_abort";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         client.simple_query("CREATE TEMP TABLE t_guc_err (value) AS VALUES (0)")?;
 
         // 1. Planning error: emit_log_hook clears GUC_ACTION_SET, xact_callback(ABORT) sees None,
         //    then AtEOXact_GUC(false) reverts it back to 'clear_on_emit_log'.
         client.simple_query("SET behavior.guc_param = 'clear_on_emit_log'")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
         client.check_connection()?;
 
         verify_that!(
             guc_events(
-                filename,
+                &trace,
                 &["emit_log_hook", "guc_check_hook", "xact_callback"]
             ),
             elements_are![
@@ -253,7 +252,7 @@ mod tests {
         // 2. Runtime error: ExecutorStart_hook clears GUC_ACTION_SET, xact_callback(ABORT) sees None,
         //    then AtEOXact_GUC(false) reverts it back to 'clear_on_executor_start'.
         client.simple_query("SET behavior.guc_param = 'clear_on_executor_start'")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         assert_that!(
             client.simple_query("SELECT 1 / value FROM t_guc_err"),
@@ -263,7 +262,7 @@ mod tests {
 
         verify_that!(
             guc_events(
-                filename,
+                &trace,
                 &[
                     "ExecutorStart_hook",
                     "emit_log_hook",
@@ -287,7 +286,7 @@ mod tests {
 
         // 3. Normal commit: ExecutorStart_hook clear persists across AtEOXact_GUC(true).
         client.simple_query("SET behavior.guc_param = 'clear_on_executor_start'")?;
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT 1")?;
 
         let after_commit: String = client.query_one("SHOW behavior.guc_param", &[])?.get(0);
@@ -297,16 +296,14 @@ mod tests {
     #[pgrx::pg_test]
     fn set_local_visibility_and_set_config_option_in_commit_rollback_and_aborted_block()
     -> Result<()> {
-        let filename =
-            "set_local_visibility_and_set_config_option_in_commit_rollback_and_aborted_block";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // 1a. SET LOCAL stays visible in COMMIT ProcessUtility_hook and PRE_COMMIT/COMMIT callbacks.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN; SET LOCAL behavior.guc_param = 'local_commit'; COMMIT")?;
 
         verify_that!(
-            guc_events(filename, &["ProcessUtility_hook", "xact_callback"]),
+            guc_events(&trace, &["ProcessUtility_hook", "xact_callback"]),
             elements_are![
                 eq(&("ProcessUtility_hook", "start", "var_set=false")),
                 eq(&("ProcessUtility_hook", "start", "var_set=true")),
@@ -325,13 +322,13 @@ mod tests {
         verify_that!(after_local_commit, eq(""))?;
 
         // 1b. ProcessUtility_hook(ROLLBACK) sees SET LOCAL before clearing it via set_config_option.
-        super::clear_trace(filename);
+        trace.clear();
         client
             .simple_query("BEGIN; SET LOCAL behavior.guc_param = 'clear_on_utility'; ROLLBACK")?;
 
         verify_that!(
             guc_events(
-                filename,
+                &trace,
                 &["ProcessUtility_hook", "guc_check_hook", "xact_callback"]
             ),
             elements_are![
@@ -358,7 +355,7 @@ mod tests {
 
         // 2. set_config_option inside ProcessUtility_hook(ROLLBACK) while in TBLOCK_ABORT.
         client.simple_query("SET behavior.guc_param = 'clear_on_utility'")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query("BEGIN")?;
         assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
@@ -369,7 +366,7 @@ mod tests {
         // set_config_option clear from ROLLBACK's ProcessUtility_hook remains active.
         verify_that!(
             guc_events(
-                filename,
+                &trace,
                 &["ProcessUtility_hook", "guc_check_hook", "xact_callback"]
             ),
             elements_are![
@@ -393,7 +390,7 @@ mod tests {
         verify_that!(after_aborted_rb, eq(""))?;
 
         // 3. SET LOCAL inside SAVEPOINT is visible in ABORT_SUB before AtEOXact_GUC restores outer_tx.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("SET LOCAL behavior.guc_param = 'outer_tx'")?;
         client.simple_query("SAVEPOINT s1")?;
@@ -408,7 +405,7 @@ mod tests {
 
         verify_that!(after_sp_rb, eq("outer_tx"))?;
         verify_that!(
-            guc_events(filename, &["subxact_callback"]),
+            guc_events(&trace, &["subxact_callback"]),
             elements_are![
                 eq(&(
                     "subxact_callback",
@@ -441,13 +438,12 @@ mod tests {
 
     #[pgrx::pg_test]
     fn guc_assign_hook_vs_check_hook_across_stack_restoration() -> Result<()> {
-        let filename = "guc_assign_hook_vs_check_hook_across_stack_restoration";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         client.simple_query(
             "CREATE FUNCTION fn_guc_proconfig() RETURNS int LANGUAGE sql \
              SET behavior.guc_param = 'proconfig_val' AS $$ SELECT 1 $$",
         )?;
-        super::clear_trace(filename);
+        trace.clear();
 
         // 1. Session SET calls check_hook then assign_hook.
         client.simple_query("SET behavior.guc_param = 's1'")?;
@@ -484,7 +480,7 @@ mod tests {
         // 6. Routine SET (proconfig / GUC_ACTION_SAVE) checks+assigns on entry, assigns on exit.
         client.simple_query("SELECT fn_guc_proconfig()")?;
 
-        let events = guc_events(filename, &["guc_check_hook", "guc_assign_hook"]);
+        let events = guc_events(&trace, &["guc_check_hook", "guc_assign_hook"]);
         client.simple_query("DROP FUNCTION fn_guc_proconfig()")?;
 
         verify_that!(
@@ -531,45 +527,46 @@ mod tests {
 
     #[pgrx::pg_test]
     fn at_eoxact_guc_resets_after_xact_callback_during_chained_transactions() -> Result<()> {
-        let filename = "at_eoxact_guc_resets_after_xact_callback_during_chained_transactions";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
-        let chained_events = |file: &str| -> Vec<(&'static str, &'static str, &'static str)> {
-            super::read_trace_rows(file)
-                .into_iter()
-                .filter_map(|row| {
-                    let details = match (row.hook, row.phase) {
-                        ("ProcessUtility_hook", "start") => row
-                            .details
-                            .split_once(" loc=")
-                            .map_or(row.details, |(h, _)| h),
-                        ("ProcessUtility_hook", "end")
-                        | ("xact_callback", _)
-                        | ("guc_assign_hook", _) => row.details,
-                        ("ExecutorStart_hook", "start") => {
-                            let without_qd =
-                                row.details.split_once(' ').map_or(row.details, |(_, r)| r);
-                            without_qd
+        let chained_events =
+            |trace: &super::Trace| -> Vec<(&'static str, &'static str, &'static str)> {
+                trace
+                    .read_rows()
+                    .into_iter()
+                    .filter_map(|row| {
+                        let details = match (row.hook, row.phase) {
+                            ("ProcessUtility_hook", "start") => row
+                                .details
                                 .split_once(" loc=")
-                                .map_or(without_qd, |(h, _)| h)
-                        }
-                        _ => return None,
-                    };
-                    Some((row.hook, row.phase, details))
-                })
-                .collect()
-        };
+                                .map_or(row.details, |(h, _)| h),
+                            ("ProcessUtility_hook", "end")
+                            | ("xact_callback", _)
+                            | ("guc_assign_hook", _) => row.details,
+                            ("ExecutorStart_hook", "start") => {
+                                let without_qd =
+                                    row.details.split_once(' ').map_or(row.details, |(_, r)| r);
+                                without_qd
+                                    .split_once(" loc=")
+                                    .map_or(without_qd, |(h, _)| h)
+                            }
+                            _ => return None,
+                        };
+                        Some((row.hook, row.phase, details))
+                    })
+                    .collect()
+            };
 
         client.simple_query("SET behavior.guc_param = 'session_val'")?;
 
         // Case 1: COMMIT AND CHAIN fires xact_callback(PRE_COMMIT/COMMIT) BEFORE AtEOXact_GUC
         // reverts SET LOCAL back to 'session_val'.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query(
             "BEGIN; SET LOCAL behavior.guc_param = 'local_val'; COMMIT AND CHAIN; SELECT 1; ROLLBACK",
         )?;
         verify_that!(
-            chained_events(filename),
+            chained_events(&trace),
             elements_are![
                 // BEGIN
                 eq(&(
@@ -614,12 +611,12 @@ mod tests {
         )?;
 
         // Case 2: ROLLBACK AND CHAIN fires xact_callback(ABORT) BEFORE AtEOXact_GUC reverts in-tx SET.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query(
             "BEGIN; SET behavior.guc_param = 'tx_set'; ROLLBACK AND CHAIN; SELECT 1; ROLLBACK",
         )?;
         verify_that!(
-            chained_events(filename),
+            chained_events(&trace),
             elements_are![
                 // BEGIN
                 eq(&(
@@ -664,7 +661,7 @@ mod tests {
 
         // Case 3: TBLOCK_ABORT_END chaining — error abort already ran xact_callback(ABORT) + AtEOXact_GUC,
         // so COMMIT AND CHAIN starts the chained transaction with session_val already restored.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN; SET LOCAL behavior.guc_param = 'local_aborted';")?;
         assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
         client.check_connection()?;
@@ -672,7 +669,7 @@ mod tests {
         client.simple_query("SELECT 1; ROLLBACK")?;
 
         verify_that!(
-            chained_events(filename),
+            chained_events(&trace),
             elements_are![
                 // BEGIN
                 eq(&(
@@ -721,10 +718,10 @@ mod tests {
     /// `set_config(...)` calls.
     #[pgrx::pg_test]
     fn set_config_and_nested_set_hook_sequencing() -> Result<()> {
-        let filename = "set_config_and_nested_set_hook_sequencing";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         let events = || -> Vec<(&'static str, &'static str, &'static str)> {
-            super::read_trace_rows(filename)
+            trace
+                .read_rows()
                 .into_iter()
                 .filter(|row| {
                     matches!(
@@ -759,7 +756,7 @@ mod tests {
         };
 
         // 1. Top-level SET: ProcessUtility(var_set=true) only (no executor frame).
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SET behavior.guc_param = 'top_set'")?;
         verify_that!(
             events(),
@@ -772,7 +769,7 @@ mod tests {
         )?;
 
         // 2. Top-level SELECT set_config(...): Executor frame only (no ProcessUtility_hook).
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT set_config('behavior.guc_param', 'top_sc', false)")?;
         verify_that!(
             events(),
@@ -791,7 +788,7 @@ mod tests {
         )?;
 
         // 3. SET inside DO: nested ProcessUtility(var_set=true) inside ProcessUtility(var_set=false).
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("DO $$ BEGIN SET behavior.guc_param = 'do_set'; END $$")?;
         verify_that!(
             events(),
@@ -814,7 +811,7 @@ mod tests {
         )?;
 
         // 4. set_config inside DO: Executor frame inside ProcessUtility(var_set=false).
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query(
             "DO $$ BEGIN PERFORM set_config('behavior.guc_param', 'do_sc', false); END $$",
         )?;
@@ -845,7 +842,7 @@ mod tests {
             "CREATE OR REPLACE FUNCTION fn_guc_sc() RETURNS void LANGUAGE plpgsql AS $$ \
              BEGIN PERFORM set_config('behavior.guc_param', 'fn_sc', false); END $$",
         )?;
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_guc_sc()")?;
         verify_that!(
             events(),

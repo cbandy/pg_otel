@@ -8,9 +8,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn extended_query_cursor_fetch_executes_incrementally() -> Result<()> {
-        let filename = "extended_query_cursor_fetch_executes_incrementally";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.execute("BEGIN", &[])?;
         client.execute("DECLARE c CURSOR FOR SELECT 1", &[])?;
@@ -82,14 +81,13 @@ mod tests {
             ("xact_callback", "COMMIT"),
         ]);
 
-        verify_that!(super::read_trace(filename), container_eq(expected))
+        verify_that!(trace.read(), container_eq(expected))
     }
 
     #[pgrx::pg_test]
     fn simple_query_cursor_fetch_executes_incrementally() -> Result<()> {
-        let filename = "simple_query_cursor_fetch_executes_incrementally";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query(
             "BEGIN; DECLARE c CURSOR FOR SELECT 1; FETCH 1 FROM c; CLOSE c; COMMIT",
@@ -153,11 +151,12 @@ mod tests {
             ("xact_callback", "COMMIT"),
         ]);
 
-        verify_that!(super::read_trace(filename), container_eq(expected))
+        verify_that!(trace.read(), container_eq(expected))
     }
 
-    fn executor_qd_events(filename: &str) -> Vec<(&'static str, &'static str, &'static str)> {
-        super::read_trace_rows(filename)
+    fn executor_qd_events(trace: &super::Trace) -> Vec<(&'static str, &'static str, &'static str)> {
+        trace
+            .read_rows()
             .into_iter()
             .filter_map(|row| {
                 let include = matches!(
@@ -181,9 +180,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn interleaved_cursors_use_distinct_query_descs_and_close_non_lifo() -> Result<()> {
-        let filename = "interleaved_cursors_use_distinct_query_descs_and_close_non_lifo";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.execute("BEGIN", &[])?;
         client.execute("DECLARE c1 CURSOR FOR SELECT 1", &[])?;
@@ -194,7 +192,7 @@ mod tests {
         client.execute("CLOSE c2", &[])?;
         client.execute("COMMIT", &[])?;
 
-        let events = executor_qd_events(filename);
+        let events = executor_qd_events(&trace);
         assert_that!(events, len(eq(12)));
         let qd1 = events[0].2;
         let qd2 = events[1].2;
@@ -221,9 +219,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn aborted_transaction_with_open_cursor_skips_executor_end() -> Result<()> {
-        let filename = "aborted_transaction_with_open_cursor_skips_executor_end";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("BEGIN")?;
         client.simple_query("DECLARE c CURSOR FOR SELECT 1")?;
@@ -231,9 +228,8 @@ mod tests {
         client.check_connection()?;
         client.simple_query("ROLLBACK")?;
 
-        let trace = super::read_trace(filename);
         verify_that!(
-            trace,
+            trace.read(),
             all!(
                 contains(eq(&("ExecutorStart_hook", "start"))),
                 contains(eq(&("xact_callback", "ABORT"))),
@@ -283,8 +279,9 @@ mod tests {
         Some((sub_id?, parent_sub_id?))
     }
 
-    fn cursor_lifecycle(filename: &str) -> Vec<CursorLifecycleEvent> {
-        super::read_trace_rows(filename)
+    fn cursor_lifecycle(trace: &super::Trace) -> Vec<CursorLifecycleEvent> {
+        trace
+            .read_rows()
             .into_iter()
             .filter_map(|row| {
                 let subxid: u32 = row.tx_subxid.parse().ok()?;
@@ -323,17 +320,16 @@ mod tests {
 
     #[pgrx::pg_test]
     fn unclosed_cursor_closes_on_commit_and_skips_executor_end_on_rollback() -> Result<()> {
-        let filename = "unclosed_cursor_closes_on_commit_and_skips_executor_end_on_rollback";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // 1. Unclosed cursor at COMMIT is closed by PreCommit_Portals before xact_callback(PRE_COMMIT).
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("DECLARE c_unclosed_commit CURSOR FOR SELECT 1")?;
         client.simple_query("FETCH 1 FROM c_unclosed_commit")?;
         client.simple_query("COMMIT")?;
 
-        let commit_events = cursor_lifecycle(filename);
+        let commit_events = cursor_lifecycle(&trace);
         let commit_qd = commit_events
             .iter()
             .find_map(|e| match e {
@@ -429,13 +425,13 @@ mod tests {
         )?;
 
         // 2. Unclosed cursor at explicit ROLLBACK skips ExecutorFinish/ExecutorEnd via AtAbort_Portals.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("DECLARE c_unclosed_rb CURSOR FOR SELECT 1")?;
         client.simple_query("FETCH 1 FROM c_unclosed_rb")?;
         client.simple_query("ROLLBACK")?;
 
-        let rb_events = cursor_lifecycle(filename);
+        let rb_events = cursor_lifecycle(&trace);
         let rb_qd = rb_events
             .iter()
             .find_map(|e| match e {
@@ -512,9 +508,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn with_hold_cursor_materializes_on_commit_and_post_commit_ops_skip_executor() -> Result<()> {
-        let filename = "with_hold_cursor_materializes_on_commit_and_post_commit_ops_skip_executor";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("BEGIN")?;
         client.simple_query("DECLARE c_hold CURSOR WITH HOLD FOR SELECT 1")?;
@@ -522,7 +517,7 @@ mod tests {
         client.simple_query("FETCH 1 FROM c_hold")?;
         client.simple_query("CLOSE c_hold")?;
 
-        let events = cursor_lifecycle(filename);
+        let events = cursor_lifecycle(&trace);
         let qd = events
             .iter()
             .find_map(|e| match e {
@@ -637,12 +632,10 @@ mod tests {
 
     #[pgrx::pg_test]
     fn savepoint_abort_and_rollback_to_drop_inner_cursor_but_preserve_outer_cursor() -> Result<()> {
-        let filename =
-            "savepoint_abort_and_rollback_to_drop_inner_cursor_but_preserve_outer_cursor";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // 1. Error inside savepoint drops inner cursor without ExecutorEnd while keeping outer cursor.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("DECLARE c_outer CURSOR FOR SELECT 1")?;
         client.simple_query("SAVEPOINT s1")?;
@@ -654,7 +647,7 @@ mod tests {
         client.simple_query("CLOSE c_outer")?;
         client.simple_query("COMMIT")?;
 
-        let err_events = cursor_lifecycle(filename);
+        let err_events = cursor_lifecycle(&trace);
         let err_qds: Vec<&'static str> = err_events
             .iter()
             .filter_map(|e| match e {
@@ -826,7 +819,7 @@ mod tests {
         )?;
 
         // 2. Explicit ROLLBACK TO s1 with no error also drops c_inner without ExecutorEnd while keeping c_outer.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("DECLARE c_outer CURSOR FOR SELECT 1")?;
         client.simple_query("SAVEPOINT s1")?;
@@ -836,7 +829,7 @@ mod tests {
         client.simple_query("CLOSE c_outer")?;
         client.simple_query("COMMIT")?;
 
-        let rb_events = cursor_lifecycle(filename);
+        let rb_events = cursor_lifecycle(&trace);
         let rb_qds: Vec<&'static str> = rb_events
             .iter()
             .filter_map(|e| match e {
@@ -1009,11 +1002,10 @@ mod tests {
 
     #[pgrx::pg_test]
     fn release_savepoint_transfers_cursor_ownership_to_parent_subtransaction() -> Result<()> {
-        let filename = "release_savepoint_transfers_cursor_ownership_to_parent_subtransaction";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // 1. Cursor created in s2 transfers to s1 on RELEASE SAVEPOINT s2, then drops on ROLLBACK TO s1.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("SAVEPOINT s1")?;
         client.simple_query("SAVEPOINT s2")?;
@@ -1021,7 +1013,7 @@ mod tests {
         client.simple_query("RELEASE SAVEPOINT s2")?;
         client.simple_query("ROLLBACK TO s1")?;
 
-        let events = cursor_lifecycle(filename);
+        let events = cursor_lifecycle(&trace);
         let qd_rel = events
             .iter()
             .find_map(|e| match e {
@@ -1146,7 +1138,7 @@ mod tests {
         client.simple_query("ROLLBACK")?;
 
         // 2. Cursor created in s1 transfers to top-level xact on RELEASE SAVEPOINT s1 and closes normally.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("SAVEPOINT s1")?;
         client.simple_query("DECLARE c_rel_ok CURSOR FOR SELECT 1")?;
@@ -1155,7 +1147,7 @@ mod tests {
         client.simple_query("CLOSE c_rel_ok")?;
         client.simple_query("COMMIT")?;
 
-        let ok_events = cursor_lifecycle(filename);
+        let ok_events = cursor_lifecycle(&trace);
         let qd_ok = ok_events
             .iter()
             .find_map(|e| match e {
@@ -1298,8 +1290,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn outer_executor_and_do_block_finish_before_returned_or_nested_cursor() -> Result<()> {
-        let filename = "outer_executor_and_do_block_finish_before_returned_or_nested_cursor";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE FUNCTION fn_cursor_open_ref() RETURNS refcursor LANGUAGE plpgsql AS $$ \
@@ -1312,14 +1303,14 @@ mod tests {
 
         // 1. PL/pgSQL function returning an open refcursor finishes its outer SELECT ExecutorEnd
         // before the returned cursor's ExecutorRun/ExecutorFinish/ExecutorEnd.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("SELECT fn_cursor_open_ref()")?;
         client.simple_query("FETCH 1 FROM rc_behavior")?;
         client.simple_query("CLOSE rc_behavior")?;
         client.simple_query("COMMIT")?;
 
-        let ref_events = cursor_lifecycle(filename);
+        let ref_events = cursor_lifecycle(&trace);
         let ref_qds: Vec<&'static str> = ref_events
             .iter()
             .filter_map(|e| match e {
@@ -1455,14 +1446,14 @@ mod tests {
         )?;
 
         // 2. Nested DECLARE via EXECUTE inside DO finishes both DECLARE and DO before FETCH/CLOSE.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("DO $$ BEGIN EXECUTE 'DECLARE c_do CURSOR FOR SELECT 1'; END $$")?;
         client.simple_query("FETCH 1 FROM c_do")?;
         client.simple_query("CLOSE c_do")?;
         client.simple_query("COMMIT")?;
 
-        let do_events = cursor_lifecycle(filename);
+        let do_events = cursor_lifecycle(&trace);
         let qd_do = do_events
             .iter()
             .find_map(|e| match e {
@@ -1577,15 +1568,14 @@ mod tests {
 
     #[pgrx::pg_test]
     fn extended_query_portal_suspension_interleaves_and_aborts_without_declare() -> Result<()> {
-        let filename = "extended_query_portal_suspension_interleaves_and_aborts_without_declare";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // Subcase A: Extended-query Execute with max_rows > 0 suspends a portal without DECLARE CURSOR,
         // interleaves cleanly with another query, and closes on portal close/commit.
         {
             let mut tx = client.transaction()?;
             let stmt = tx.prepare("SELECT i FROM generate_series(1, 3) AS i")?;
-            super::clear_trace(filename);
+            trace.clear();
 
             let portal = tx.bind(&stmt, &[])?;
             let rows1 = tx.query_portal(&portal, 1)?;
@@ -1600,7 +1590,7 @@ mod tests {
             tx.commit()?;
         }
 
-        let events = executor_qd_events(filename);
+        let events = executor_qd_events(&trace);
         assert_that!(events, len(eq(14)));
         let qd_portal = events[0].2;
         let qd_other = events[3].2;
@@ -1628,7 +1618,8 @@ mod tests {
             ]
         )?;
         verify_that!(
-            super::read_trace(filename)
+            trace
+                .read()
                 .into_iter()
                 .filter(|(h, _)| matches!(*h, "ProcessUtility_hook" | "ExecutorStart_hook"))
                 .collect::<Vec<_>>(),
@@ -1647,7 +1638,7 @@ mod tests {
         {
             let mut tx = client.transaction()?;
             let stmt = tx.prepare("SELECT i FROM generate_series(1, 3) AS i")?;
-            super::clear_trace(filename);
+            trace.clear();
 
             let portal = tx.bind(&stmt, &[])?;
             let rows1 = tx.query_portal(&portal, 1)?;
@@ -1658,7 +1649,7 @@ mod tests {
             tx.rollback()?;
         }
 
-        let abort_events = executor_qd_events(filename);
+        let abort_events = executor_qd_events(&trace);
         assert_that!(abort_events, len(eq(3)));
         let qd_abort = abort_events[0].2;
         verify_that!(
@@ -1669,20 +1660,16 @@ mod tests {
                 eq(&("ExecutorRun_hook", "end", qd_abort)),
             ]
         )?;
-        verify_that!(
-            super::read_trace(filename),
-            contains(eq(&("xact_callback", "ABORT")))
-        )
+        verify_that!(trace.read(), contains(eq(&("xact_callback", "ABORT"))))
     }
 
     #[pgrx::pg_test]
     fn cursor_fetch_and_with_hold_errors_unwind_active_executor_run_only() -> Result<()> {
-        let filename = "cursor_fetch_and_with_hold_errors_unwind_active_executor_run_only";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // 1. FETCH failing inside a transaction unwinds from ExecutorRun_hook(start) directly to
         //    xact_callback(ABORT), leaving sibling idle cursor unmarked and skipping ExecutorEnd_hook.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query(
             "DECLARE c_bad CURSOR FOR SELECT 1/x FROM generate_series(0, 1) AS g(x)",
@@ -1692,7 +1679,7 @@ mod tests {
         client.check_connection()?;
         client.simple_query("ROLLBACK")?;
 
-        let tx_events = cursor_lifecycle(filename);
+        let tx_events = cursor_lifecycle(&trace);
         let tx_qds: Vec<&'static str> = tx_events
             .iter()
             .filter_map(|e| match e {
@@ -1777,7 +1764,7 @@ mod tests {
         // 2. FETCH failing inside SAVEPOINT on an outer cursor marks that active outer cursor
         //    PORTAL_FAILED on ABORT_SUB (skipping ExecutorFinish/ExecutorEnd even at COMMIT),
         //    while preserving the idle outer cursor for FETCH, CLOSE, and COMMIT.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query(
             "DECLARE c_bad CURSOR FOR SELECT 1/x FROM generate_series(0, 1) AS g(x)",
@@ -1791,7 +1778,7 @@ mod tests {
         client.simple_query("CLOSE c_idle")?;
         client.simple_query("COMMIT")?;
 
-        let sp_events = cursor_lifecycle(filename);
+        let sp_events = cursor_lifecycle(&trace);
         let sp_qds: Vec<&'static str> = sp_events
             .iter()
             .filter_map(|e| match e {
@@ -1974,7 +1961,7 @@ mod tests {
 
         // 3. WITH HOLD cursor failing during COMMIT materialization runs ExecutorRun_hook(start)
         //    after COMMIT's ProcessUtility_hook(end) and unwinds directly to ABORT.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query(
             "DECLARE c_hold_err CURSOR WITH HOLD FOR SELECT 1/x FROM generate_series(0, 1) AS g(x)",
@@ -1982,7 +1969,7 @@ mod tests {
         assert_that!(client.simple_query("COMMIT"), err(anything()));
         client.check_connection()?;
 
-        let hold_events = cursor_lifecycle(filename);
+        let hold_events = cursor_lifecycle(&trace);
         let qd_hold = hold_events
             .iter()
             .find_map(|e| match e {
@@ -2044,8 +2031,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn open_cursor_across_procedure_spi_commit_and_rollback() -> Result<()> {
-        let filename = "open_cursor_across_procedure_spi_commit_and_rollback";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         client.simple_query(
             "CREATE TABLE t_proc_cur (id int); \
              INSERT INTO t_proc_cur VALUES (1), (2), (3); \
@@ -2054,7 +2040,7 @@ mod tests {
 
         // Case 1: SPI_rollback with an open cursor inside DO aborts and closes the portal
         // without running ExecutorEnd_hook for the cursor, while DO itself completes.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query(
             "DO $$ DECLARE c REFCURSOR; r int; BEGIN \
              OPEN c FOR SELECT id FROM t_proc_cur; \
@@ -2062,7 +2048,7 @@ mod tests {
              ROLLBACK; \
              END $$;",
         )?;
-        let rollback_events = cursor_lifecycle(filename);
+        let rollback_events = cursor_lifecycle(&trace);
         let qd_rb = rollback_events
             .iter()
             .find_map(|e| match e {
@@ -2076,7 +2062,7 @@ mod tests {
             .expect("expected cursor ExecutorStart_hook in Case 1");
 
         // Case 2: SPI_commit with an open non-holdable cursor inside DO.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query(
             "DO $$ DECLARE c REFCURSOR; r int; BEGIN \
              OPEN c FOR SELECT id FROM t_proc_cur; \
@@ -2084,7 +2070,7 @@ mod tests {
              COMMIT; \
              END $$;",
         )?;
-        let commit_events = cursor_lifecycle(filename);
+        let commit_events = cursor_lifecycle(&trace);
         let qd_commit = commit_events
             .iter()
             .find_map(|e| match e {
@@ -2098,7 +2084,7 @@ mod tests {
             .expect("expected cursor ExecutorStart_hook in Case 2");
 
         // Case 3: Failed SPI_commit (deferred PK violation) with an open cursor inside DO.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query(
                 "DO $$ DECLARE c REFCURSOR; r int; BEGIN \
@@ -2111,7 +2097,7 @@ mod tests {
             err(anything())
         );
         client.check_connection()?;
-        let failed_commit_events = cursor_lifecycle(filename);
+        let failed_commit_events = cursor_lifecycle(&trace);
 
         client.simple_query("DROP TABLE t_proc_cur_pk, t_proc_cur")?;
 

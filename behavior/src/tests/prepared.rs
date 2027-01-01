@@ -8,19 +8,18 @@ mod tests {
 
     #[pgrx::pg_test]
     fn prepared_statement_execution_reuses_plan() -> Result<()> {
-        let filename = "prepared_statement_execution_reuses_plan";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // Force immediate plan caching, bypassing PostgreSQL's default "auto" 5-execution threshold
         client.simple_query("SET plan_cache_mode = force_generic_plan")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query(
             "PREPARE p_seq AS SELECT 1; EXECUTE p_seq; EXECUTE p_seq; DEALLOCATE p_seq",
         )?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement: PREPARE + EXECUTE + EXECUTE + DEALLOCATE
                 // PREPARE
@@ -100,18 +99,17 @@ mod tests {
 
     #[pgrx::pg_test]
     fn extended_query_bind_error_aborts_before_executor() -> Result<()> {
-        let filename = "extended_query_bind_error_aborts_before_executor";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         let stmt = client.prepare("SELECT $1::int")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         assert_that!(client.query(&stmt, &[&InvalidInt4]), err(anything()));
 
         client.check_connection()?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // ERROR: invalid input syntax for type integer: "not_an_int"
                 eq(&("xact_callback", "ABORT")),
