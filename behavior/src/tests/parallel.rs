@@ -36,8 +36,9 @@ mod tests {
         (parallel_mode, param)
     }
 
-    fn parallel_events(filename: &str) -> Vec<ParallelEvent> {
-        super::read_trace_rows(filename)
+    fn parallel_events(trace: &super::Trace) -> Vec<ParallelEvent> {
+        trace
+            .read_rows()
             .into_iter()
             .filter_map(|row| {
                 let worker: i32 = row.worker.parse().ok()?;
@@ -96,8 +97,8 @@ mod tests {
 
     type HookPhase = (&'static str, &'static str);
 
-    fn partition_events_by_pid(filename: &str) -> (Vec<HookPhase>, Vec<HookPhase>) {
-        let rows = super::read_trace_rows(filename);
+    fn partition_events_by_pid(trace: &super::Trace) -> (Vec<HookPhase>, Vec<HookPhase>) {
+        let rows = trace.read_rows();
         let leader_pid = rows
             .iter()
             .find(|row| row.hook == "emit_log_hook")
@@ -118,16 +119,15 @@ mod tests {
 
     #[pgrx::pg_test]
     fn parallel_query_executes_parallel_commit_callback() -> Result<()> {
-        let filename = "parallel_query_executes_parallel_commit_callback";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         enable_parallel_regress(&mut client)?;
 
         client.simple_query("CREATE TABLE t_par AS SELECT generate_series(1, 1000) AS id")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query("SELECT count(*) FROM t_par")?;
 
-        let (leader_events, worker_events) = partition_events_by_pid(filename);
+        let (leader_events, worker_events) = partition_events_by_pid(&trace);
         client.simple_query("DROP TABLE t_par")?;
 
         verify_that!(
@@ -186,12 +186,11 @@ mod tests {
 
     #[pgrx::pg_test]
     fn parallel_query_error_runs_parallel_abort_callback() -> Result<()> {
-        let filename = "parallel_query_error_runs_parallel_abort_callback";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         enable_parallel_regress(&mut client)?;
 
         client.simple_query("CREATE TABLE t_par_err AS SELECT 0 AS value")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         assert_that!(
             client.simple_query("SELECT 1 / value FROM t_par_err"),
@@ -199,7 +198,7 @@ mod tests {
         );
         client.check_connection()?;
 
-        let (leader_events, worker_events) = partition_events_by_pid(filename);
+        let (leader_events, worker_events) = partition_events_by_pid(&trace);
         client.simple_query("DROP TABLE t_par_err")?;
 
         verify_that!(
@@ -246,16 +245,15 @@ mod tests {
 
     #[pgrx::pg_test]
     fn parallel_worker_number_parallel_mode_and_guc_propagation() -> Result<()> {
-        let filename = "parallel_worker_number_parallel_mode_and_guc_propagation";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         enable_parallel_regress(&mut client)?;
 
         client.simple_query("CREATE TABLE t_par_state AS SELECT generate_series(1, 1000) AS id")?;
         client.simple_query("SET behavior.guc_param = 'propagate_on_executor_start'")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query("SELECT count(*) FROM t_par_state")?;
-        let (leader, worker) = partition_leader_worker(parallel_events(filename));
+        let (leader, worker) = partition_leader_worker(parallel_events(&trace));
         let remaining: String = client
             .query_one("SELECT current_setting('behavior.guc_param')", &[])?
             .get(0);
@@ -333,8 +331,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn nested_parallel_query_in_do_and_cursor_guc_serialization_timing() -> Result<()> {
-        let filename = "nested_parallel_query_in_do_and_cursor_guc_serialization_timing";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         enable_parallel_regress(&mut client)?;
 
         client.simple_query(
@@ -343,9 +340,9 @@ mod tests {
 
         // 1. Nested parallel query inside DO propagates GUC to worker.
         client.simple_query("SET behavior.guc_param = 'propagate_on_executor_start'")?;
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("DO $$ BEGIN PERFORM count(*) FROM t_par_nested_state; END $$")?;
-        let (do_leader, do_worker) = partition_leader_worker(parallel_events(filename));
+        let (do_leader, do_worker) = partition_leader_worker(parallel_events(&trace));
 
         verify_that!(
             do_leader,
@@ -393,7 +390,7 @@ mod tests {
         // 2. Parallel cursor: DECLARE CURSOR omits CURSOR_OPT_PARALLEL_OK, so parallelModeNeeded
         //    is false and the cursor runs sequentially without launching parallel workers.
         client.simple_query("SET behavior.guc_param = 'propagate_on_executor_start'")?;
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("DECLARE c_par CURSOR FOR SELECT count(*) FROM t_par_nested_state")?;
         client.simple_query("SET behavior.guc_param = 'changed_before_fetch'")?;
@@ -401,7 +398,7 @@ mod tests {
         client.simple_query("CLOSE c_par")?;
         client.simple_query("COMMIT")?;
 
-        let (cur_leader, cur_worker) = partition_leader_worker(parallel_events(filename));
+        let (cur_leader, cur_worker) = partition_leader_worker(parallel_events(&trace));
         client.simple_query("DROP TABLE t_par_nested_state")?;
 
         verify_that!(
@@ -434,8 +431,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn nested_sql_inside_parallel_worker_runs_paired_executor_hooks() -> Result<()> {
-        let filename = "nested_sql_inside_parallel_worker_runs_paired_executor_hooks";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         enable_parallel_regress(&mut client)?;
 
         client.simple_query(
@@ -448,10 +444,10 @@ mod tests {
              END; $$;",
         )?;
         client.simple_query("SET behavior.guc_param = 'propagate_on_executor_start'")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query("SELECT fn_par_nested_sql(id) FROM t_par_fn")?;
-        let (_leader, worker) = partition_leader_worker(parallel_events(filename));
+        let (_leader, worker) = partition_leader_worker(parallel_events(&trace));
         client.simple_query("DROP FUNCTION fn_par_nested_sql(int); DROP TABLE t_par_fn")?;
 
         let mut expected_worker = Vec::new();
@@ -512,8 +508,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn parallel_mode_guc_action_save_succeeds_and_action_set_fails() -> Result<()> {
-        let filename = "parallel_mode_guc_action_save_succeeds_and_action_set_fails";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         enable_parallel_regress(&mut client)?;
         client.simple_query(
             "CREATE FUNCTION fn_par_save() RETURNS int LANGUAGE plpgsql PARALLEL RESTRICTED \
@@ -524,49 +519,54 @@ mod tests {
              DECLARE x int; BEGIN SELECT v INTO x FROM (VALUES (1)) t(v); RETURN x; END; $$;",
         )?;
 
-        let project_parallel_rows =
-            |file: &str| -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
-                super::read_trace_rows(file)
-                    .into_iter()
-                    .map(|row| {
-                        assert_eq!(row.worker, "-1");
-                        let detail = match (row.hook, row.phase) {
-                            (
-                                "ExecutorStart_hook" | "ExecutorRun_hook" | "ExecutorEnd_hook",
-                                "start",
-                            ) => {
-                                let without_qd =
-                                    row.details.split_once(' ').map_or(row.details, |(_, r)| r);
-                                without_qd
-                                    .split_once(" loc=")
-                                    .map_or(without_qd, |(h, _)| h)
-                            }
-                            ("emit_log_hook", "entry") => {
-                                let without_elevel =
-                                    row.details.split_once(' ').map_or(row.details, |(_, r)| r);
-                                without_elevel
-                                    .split_once(" message=")
-                                    .map_or(without_elevel, |(h, _)| h)
-                            }
-                            ("fmgr_hook", _) => row
-                                .details
-                                .split_once("param=")
-                                .map_or("", |(_, rest)| rest),
-                            ("guc_check_hook", _)
-                            | ("guc_assign_hook", _)
-                            | ("xact_callback", _) => row.details,
-                            _ => "",
-                        };
-                        (row.hook, row.phase, row.in_parallel_mode, detail)
-                    })
-                    .collect()
-            };
+        let project_parallel_rows = |trace: &super::Trace| -> Vec<(
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+        )> {
+            trace
+                .read_rows()
+                .into_iter()
+                .map(|row| {
+                    assert_eq!(row.worker, "-1");
+                    let detail = match (row.hook, row.phase) {
+                        (
+                            "ExecutorStart_hook" | "ExecutorRun_hook" | "ExecutorEnd_hook",
+                            "start",
+                        ) => {
+                            let without_qd =
+                                row.details.split_once(' ').map_or(row.details, |(_, r)| r);
+                            without_qd
+                                .split_once(" loc=")
+                                .map_or(without_qd, |(h, _)| h)
+                        }
+                        ("emit_log_hook", "entry") => {
+                            let without_elevel =
+                                row.details.split_once(' ').map_or(row.details, |(_, r)| r);
+                            without_elevel
+                                .split_once(" message=")
+                                .map_or(without_elevel, |(h, _)| h)
+                        }
+                        ("fmgr_hook", _) => row
+                            .details
+                            .split_once("param=")
+                            .map_or("", |(_, rest)| rest),
+                        ("guc_check_hook", _) | ("guc_assign_hook", _) | ("xact_callback", _) => {
+                            row.details
+                        }
+                        _ => "",
+                    };
+                    (row.hook, row.phase, row.in_parallel_mode, detail)
+                })
+                .collect()
+        };
 
         // Case 1: Routine proconfig (GUC_ACTION_SAVE) succeeds inside IsInParallelMode() == true.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_par_save()")?;
         verify_that!(
-            project_parallel_rows(filename),
+            project_parallel_rows(&trace),
             elements_are![
                 eq(&("emit_log_hook", "entry", "false", "sqlstate=00000")),
                 eq(&("post_parse_analyze_hook", "start", "false", "")),
@@ -639,7 +639,7 @@ mod tests {
 
         // Case 2: set_config_option(..., GUC_ACTION_SET) in ExecutorStart_hook fails with 25000
         // inside IsInParallelMode() == true.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("SELECT fn_par_clear_fail()"),
             err(predicate(|e: &postgres::Error| {
@@ -647,7 +647,7 @@ mod tests {
             }))
         );
         client.check_connection()?;
-        let fail_rows = project_parallel_rows(filename);
+        let fail_rows = project_parallel_rows(&trace);
 
         client.simple_query(
             "DROP FUNCTION fn_par_clear_fail(); \
@@ -715,15 +715,14 @@ mod tests {
 
     #[pgrx::pg_test]
     fn portal_max_rows_and_nested_parallel_mode_suppress_workers() -> Result<()> {
-        let filename = "portal_max_rows_and_nested_parallel_mode_suppress_workers";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         client.simple_query("CREATE TABLE t_par_portal AS SELECT generate_series(1, 5) AS id")?;
 
         // Part A: Extended-query Execute with max_rows > 0 suppresses parallel workers (and
         // resumed Execute with max_rows == 0 also runs without spawning workers).
         enable_parallel_regress(&mut client)?;
         let stmt = client.prepare("SELECT id FROM t_par_portal")?;
-        super::clear_trace(filename);
+        trace.clear();
         {
             let mut tx = client.transaction()?;
             let portal = tx.bind(&stmt, &[])?;
@@ -734,7 +733,7 @@ mod tests {
             tx.commit()?;
         }
 
-        let portal_rows = super::read_trace_rows(filename);
+        let portal_rows = trace.read_rows();
         let portal_workers: Vec<&'static str> = portal_rows
             .iter()
             .filter(|row| row.worker != "-1")
@@ -765,21 +764,21 @@ mod tests {
              CREATE FUNCTION fn_par_inner_scan() RETURNS bigint LANGUAGE sql PARALLEL SAFE AS \
              $$ SELECT count(*) FROM t_par_portal $$;",
         )?;
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query(
             "SELECT fn_par_inner_scan(), c FROM (SELECT count(*) AS c FROM t_par_portal) s",
         )?;
-        let nested_exec_starts: Vec<(&'static str, &'static str, bool)> =
-            super::read_trace_rows(filename)
-                .into_iter()
-                .filter(|row| {
-                    row.worker == "-1" && row.hook == "ExecutorStart_hook" && row.phase == "start"
-                })
-                .map(|row| {
-                    let parallel_mode = row.details.contains("parallel_mode=true");
-                    (row.hook, row.in_parallel_mode, parallel_mode)
-                })
-                .collect();
+        let nested_exec_starts: Vec<(&'static str, &'static str, bool)> = trace
+            .read_rows()
+            .into_iter()
+            .filter(|row| {
+                row.worker == "-1" && row.hook == "ExecutorStart_hook" && row.phase == "start"
+            })
+            .map(|row| {
+                let parallel_mode = row.details.contains("parallel_mode=true");
+                (row.hook, row.in_parallel_mode, parallel_mode)
+            })
+            .collect();
 
         client.simple_query("DROP FUNCTION fn_par_inner_scan(); DROP TABLE t_par_portal;")?;
 
@@ -803,33 +802,32 @@ mod tests {
 
     #[pgrx::pg_test]
     fn parallel_worker_restore_guc_state_replays_guc_hooks() -> Result<()> {
-        let filename = "parallel_worker_restore_guc_state_replays_guc_hooks";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
         enable_parallel_regress(&mut client)?;
         client.simple_query("CREATE TABLE t_par_guc AS SELECT 1 AS id")?;
         client.simple_query("SET behavior.guc_param = 'worker_replay'")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query("SELECT count(*) FROM t_par_guc")?;
-        let worker_rows: Vec<(&'static str, &'static str, &'static str, &'static str)> =
-            super::read_trace_rows(filename)
-                .into_iter()
-                .filter(|row| row.worker != "-1")
-                .filter_map(|row| {
-                    let detail = match (row.hook, row.phase) {
-                        ("guc_check_hook", _) | ("guc_assign_hook", _) => row.details,
-                        ("ExecutorStart_hook", "start") => {
-                            let without_qd =
-                                row.details.split_once(' ').map_or(row.details, |(_, r)| r);
-                            without_qd
-                                .split_once(" loc=")
-                                .map_or(without_qd, |(h, _)| h)
-                        }
-                        _ => return None,
-                    };
-                    Some((row.hook, row.phase, row.in_parallel_mode, detail))
-                })
-                .collect();
+        let worker_rows: Vec<(&'static str, &'static str, &'static str, &'static str)> = trace
+            .read_rows()
+            .into_iter()
+            .filter(|row| row.worker != "-1")
+            .filter_map(|row| {
+                let detail = match (row.hook, row.phase) {
+                    ("guc_check_hook", _) | ("guc_assign_hook", _) => row.details,
+                    ("ExecutorStart_hook", "start") => {
+                        let without_qd =
+                            row.details.split_once(' ').map_or(row.details, |(_, r)| r);
+                        without_qd
+                            .split_once(" loc=")
+                            .map_or(without_qd, |(h, _)| h)
+                    }
+                    _ => return None,
+                };
+                Some((row.hook, row.phase, row.in_parallel_mode, detail))
+            })
+            .collect();
 
         client.simple_query("DROP TABLE t_par_guc")?;
 

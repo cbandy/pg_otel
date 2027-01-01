@@ -8,9 +8,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn explain_select_skips_executor_run_finish() -> Result<()> {
-        let filename = "explain_select_skips_executor_run_finish";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("EXPLAIN SELECT 1")?;
 
@@ -65,14 +64,13 @@ mod tests {
             ("xact_callback", "COMMIT"),
         ]);
 
-        verify_that!(super::read_trace(filename), container_eq(expected))
+        verify_that!(trace.read(), container_eq(expected))
     }
 
     #[pgrx::pg_test]
     fn explain_analyze_select_invokes_executor() -> Result<()> {
-        let filename = "explain_analyze_select_invokes_executor";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("EXPLAIN (ANALYZE) SELECT 1")?;
 
@@ -130,6 +128,6 @@ mod tests {
             ("xact_callback", "COMMIT"),
         ]);
 
-        verify_that!(super::read_trace(filename), container_eq(expected))
+        verify_that!(trace.read(), container_eq(expected))
     }
 }

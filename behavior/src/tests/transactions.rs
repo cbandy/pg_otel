@@ -8,14 +8,13 @@ mod tests {
 
     #[pgrx::pg_test]
     fn explicit_transaction_runs_xact_callback_at_commit() -> Result<()> {
-        let filename = "explicit_transaction_runs_xact_callback_at_commit";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("BEGIN; SELECT 42; COMMIT")?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement; BEGIN + SELECT + COMMIT
                 // BEGIN
@@ -51,14 +50,13 @@ mod tests {
 
     #[pgrx::pg_test]
     fn explicit_rollback_runs_xact_callback_with_abort() -> Result<()> {
-        let filename = "explicit_rollback_runs_xact_callback_with_abort";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("BEGIN; SELECT 42; ROLLBACK")?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement; BEGIN + SELECT + ROLLBACK
                 // BEGIN
@@ -93,9 +91,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn extended_query_transaction_error_ends_transaction() -> Result<()> {
-        let filename = "extended_query_transaction_error_ends_transaction";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.execute("BEGIN", &[])?;
         assert_that!(client.execute("SELECT 1 / 0", &[]), err(anything()));
@@ -109,7 +106,7 @@ mod tests {
         client.execute("SELECT 1", &[])?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 // BEGIN
                 eq(&("post_parse_analyze_hook", "start")),
@@ -159,9 +156,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn simple_query_transaction_error_exits_early() -> Result<()> {
-        let filename = "simple_query_transaction_error_exits_early";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         // Postgres ignores any statements that follow an error during Simple Query ('Q')
         assert_that!(
@@ -178,7 +174,7 @@ mod tests {
         client.execute("SELECT 1", &[])?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement; BEGIN + SELECT 1/0 + ROLLBACK
                 // BEGIN
@@ -226,9 +222,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn extended_query_savepoint_rollback_recovers_transaction() -> Result<()> {
-        let filename = "extended_query_savepoint_rollback_recovers_transaction";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.execute("BEGIN", &[])?;
         client.execute("SAVEPOINT s1", &[])?;
@@ -243,7 +238,7 @@ mod tests {
         client.execute("COMMIT", &[])?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 // BEGIN
                 eq(&("post_parse_analyze_hook", "start")),
@@ -291,9 +286,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn simple_query_savepoint_error_exits_early() -> Result<()> {
-        let filename = "simple_query_savepoint_error_exits_early";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         // Postgres ignores any statements that follow an error during Simple Query ('Q')
         assert_that!(
@@ -310,7 +304,7 @@ mod tests {
         client.execute("COMMIT", &[])?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement; BEGIN + SAVEPOINT + SELECT + ROLLBACK + COMMIT
                 // BEGIN
@@ -355,14 +349,13 @@ mod tests {
 
     #[pgrx::pg_test]
     fn rollback_over_savepoints() -> Result<()> {
-        let filename = "rollback_over_savepoint";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("BEGIN; SAVEPOINT s1; SAVEPOINT s2; ROLLBACK")?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement; BEGIN + SAVEPOINT + SAVEPOINT + ROLLBACK
                 // BEGIN
@@ -396,9 +389,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn savepoint_outside_transaction_errors() -> Result<()> {
-        let filename = "savepoint_outside_transaction_errors";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         assert_that!(
             client.simple_query("SAVEPOINT s1"),
@@ -411,7 +403,7 @@ mod tests {
         client.check_connection()?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement: SAVEPOINT s1
                 eq(&("post_parse_analyze_hook", "start")),
@@ -425,9 +417,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn pre_execution_lock_timeout_aborts_without_executor() -> Result<()> {
-        let filename = "pre_execution_lock_timeout_aborts_without_executor";
-        let mut client = super::setup_test(filename);
-        let mut holder = super::new_client(&format!("{filename}_holder"));
+        super::setup_test!(mut client, trace);
+        let mut holder = trace.derived("holder").connect();
 
         client.simple_query("CREATE TABLE IF NOT EXISTS t_lock_test (id int)")?;
 
@@ -435,7 +426,7 @@ mod tests {
         xact.simple_query("LOCK TABLE t_lock_test IN ACCESS EXCLUSIVE MODE")?;
 
         client.simple_query("SET lock_timeout = '50ms'")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         assert_that!(
             client.simple_query("SELECT * FROM t_lock_test"),
@@ -446,7 +437,7 @@ mod tests {
         xact.rollback()?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("emit_log_hook", "entry")), // ERROR: canceling statement due to lock timeout

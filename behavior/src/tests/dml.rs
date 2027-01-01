@@ -8,15 +8,14 @@ mod tests {
 
     #[pgrx::pg_test]
     fn simple_select_is_one_pipeline() -> Result<()> {
-        let filename = "simple_select_is_one_pipeline";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1")?;
 
         // Standard SELECT execution flow
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("post_parse_analyze_hook", "start")),
@@ -41,15 +40,14 @@ mod tests {
 
     #[pgrx::pg_test]
     fn materialized_cte_barrier_is_one_pipeline() -> Result<()> {
-        let filename = "materialized_cte_barrier_is_one_pipeline";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("WITH c AS MATERIALIZED (SELECT 1) SELECT * FROM c")?;
 
         // Materialized CTE: single planner and executor invocation
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("post_parse_analyze_hook", "start")),
@@ -74,15 +72,14 @@ mod tests {
 
     #[pgrx::pg_test]
     fn recursive_cte_is_one_pipeline() -> Result<()> {
-        let filename = "recursive_cte_is_one_pipeline";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("WITH RECURSIVE c(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM c WHERE n < 3) SELECT * FROM c")?;
 
         // Recursive CTE: single executor
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("post_parse_analyze_hook", "start")),
@@ -108,12 +105,11 @@ mod tests {
     // NOTE: MERGE looks very similar: parser + planner + executor.
     #[pgrx::pg_test]
     fn upsert_is_one_pipeline() -> Result<()> {
-        let filename = "upsert_is_one_pipeline";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query("CREATE TEMP TABLE t_up (id int primary key, value text);")?;
         client.simple_query("INSERT INTO t_up VALUES (1, 'a');")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.execute(
             "INSERT INTO t_up VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value",
@@ -122,7 +118,7 @@ mod tests {
 
         // Speculative insert then update is one execution
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 // Parse ('P') message
                 eq(&("post_parse_analyze_hook", "start")),

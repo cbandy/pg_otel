@@ -7,8 +7,9 @@ mod tests {
     use googletest::prelude::*;
 
     /// Filters trace log lines to events that have SQL contents.
-    fn pipeline_starts(filename: &str) -> Vec<&'static str> {
-        super::read_trace_rows(filename)
+    fn pipeline_starts(trace: &super::Trace) -> Vec<&'static str> {
+        trace
+            .read_rows()
             .into_iter()
             .filter_map(|row| {
                 let details = row
@@ -42,14 +43,13 @@ mod tests {
     /// semicolon. All hooks have identical offsets.
     #[pgrx::pg_test]
     fn full_pipeline_offsets() -> Result<()> {
-        let filename = "full_pipeline_offsets";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1;")?;
 
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(&"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1;\""),
                 eq(&"planner_hook\tstart\tloc=0 len=8 sql=\"SELECT 1;\""),
@@ -66,9 +66,8 @@ mod tests {
     ///   and excludes the terminating semicolon.
     #[pgrx::pg_test]
     fn leading_comment() -> Result<()> {
-        let filename = "leading_comment";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("/* tp=1 */ SELECT 1;")?;
 
@@ -81,7 +80,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=19 sql=\"/* tp=1 */ SELECT 1;\""),
                         eq(&"planner_hook\tstart\tloc=0 len=19 sql=\"/* tp=1 */ SELECT 1;\""),
@@ -91,7 +90,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=11 len=8 sql=\"/* tp=1 */ SELECT 1;\""),
                         eq(&"planner_hook\tstart\tloc=11 len=8 sql=\"/* tp=1 */ SELECT 1;\""),
@@ -114,14 +113,13 @@ mod tests {
     /// to ensure the comment remains part of the statement.
     #[pgrx::pg_test]
     fn trailing_comment_pre_semicolon() -> Result<()> {
-        let filename = "trailing_comment_pre_semicolon";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1 /* tp=1 */;")?;
 
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(&"post_parse_analyze_hook\tstart\tloc=0 len=19 sql=\"SELECT 1 /* tp=1 */;\""),
                 eq(&"planner_hook\tstart\tloc=0 len=19 sql=\"SELECT 1 /* tp=1 */;\""),
@@ -136,14 +134,13 @@ mod tests {
     /// is outside the statement boundary and is excluded from execution pipeline offsets.
     #[pgrx::pg_test]
     fn trailing_comment_post_semicolon() -> Result<()> {
-        let filename = "trailing_comment_post_semicolon";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1; /* tp=1 */")?;
 
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(&"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; /* tp=1 */\""),
                 eq(&"planner_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; /* tp=1 */\""),
@@ -160,9 +157,8 @@ mod tests {
     ///   - v13–17 starts just after the semicolon, so `loc=9 len=9` starts at the space character.
     #[pgrx::pg_test]
     fn multi_statement_batch() -> Result<()> {
-        let filename = "multi_statement_batch";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1; SELECT 2;")?;
 
@@ -175,7 +171,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; SELECT 2;\""),
                         eq(&"planner_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; SELECT 2;\""),
@@ -188,7 +184,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; SELECT 2;\""),
                         eq(&"planner_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; SELECT 2;\""),
@@ -212,9 +208,8 @@ mod tests {
     ///   - v13–17 starts just after the semicolon, so `loc=9 len=20` includes the comment in the slice.
     #[pgrx::pg_test]
     fn interstitial_comment() -> Result<()> {
-        let filename = "interstitial_comment";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1; /* tp=2 */ SELECT 2;")?;
 
@@ -227,7 +222,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; /* tp=2 */ SELECT 2;\""
@@ -248,7 +243,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; /* tp=2 */ SELECT 2;\""
@@ -282,9 +277,8 @@ mod tests {
     ///   - v13–17 starts just after the semicolon (`loc=20 len=20`) and includes the trailing comment.
     #[pgrx::pg_test]
     fn mixed_comments_in_batch() -> Result<()> {
-        let filename = "mixed_comments_in_batch";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("/* tp=1 */ SELECT 1; SELECT 2 /* tp=2 */;")?;
 
@@ -297,7 +291,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=19 sql=\"/* tp=1 */ SELECT 1; SELECT 2 /* tp=2 */;\""
@@ -322,7 +316,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=11 len=8 sql=\"/* tp=1 */ SELECT 1; SELECT 2 /* tp=2 */;\""
@@ -358,9 +352,8 @@ mod tests {
     ///   - v13–17 includes the leading space, `loc=39 len=9`.
     #[pgrx::pg_test]
     fn utility_statement_batch() -> Result<()> {
-        let filename = "utility_statement_batch";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("CREATE TEMP TABLE t_util_test (id int); SELECT 1;")?;
 
@@ -373,7 +366,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=38 sql=\"CREATE TEMP TABLE t_util_test (id int); SELECT 1;\""
@@ -395,7 +388,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=38 sql=\"CREATE TEMP TABLE t_util_test (id int); SELECT 1;\""
@@ -427,9 +420,8 @@ mod tests {
     /// - `COMMIT`: Utility statement. v18+ covers `COMMIT`, `loc=17 len=6`. v13–17 starts after semicolon, `loc=16 len=7`.
     #[pgrx::pg_test]
     fn transaction_commands_batch() -> Result<()> {
-        let filename = "transaction_commands_batch";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("BEGIN; SELECT 1; COMMIT;")?;
 
@@ -442,7 +434,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=5 sql=\"BEGIN; SELECT 1; COMMIT;\""),
                         eq(&"ProcessUtility_hook\tstart\tloc=0 len=5 sql=\"BEGIN; SELECT 1; COMMIT;\""),
@@ -458,7 +450,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=5 sql=\"BEGIN; SELECT 1; COMMIT;\""),
                         eq(&"ProcessUtility_hook\tstart\tloc=0 len=5 sql=\"BEGIN; SELECT 1; COMMIT;\""),
@@ -483,14 +475,13 @@ mod tests {
     /// by semicolon; `loc=0 len=0` indicates that the entire query string constitutes the statement.
     #[pgrx::pg_test]
     fn extended_query_protocol() -> Result<()> {
-        let filename = "extended_query_protocol";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.query("SELECT $1::int", &[&1i32])?;
 
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(&"post_parse_analyze_hook\tstart\tloc=0 len=0 sql=\"SELECT $1::int\""),
                 eq(&"planner_hook\tstart\tloc=0 len=0 sql=\"SELECT $1::int\""),
@@ -506,11 +497,10 @@ mod tests {
     /// - With a trailing semicolon, `len` ends before `;`; without `;`, `len=0` runs to EOF.
     #[pgrx::pg_test]
     fn extended_query_leading_comment_and_semicolon() -> Result<()> {
-        let filename = "extended_query_leading_comment_and_semicolon";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // 1. Leading comment, no semicolon.
-        super::clear_trace(filename);
+        trace.clear();
         client.query("/* tp=1 */ SELECT $1::int", &[&1i32])?;
         std::cfg_select! {
             any(
@@ -521,7 +511,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=0 sql=\"/* tp=1 */ SELECT $1::int\""),
                         eq(&"planner_hook\tstart\tloc=0 len=0 sql=\"/* tp=1 */ SELECT $1::int\""),
@@ -531,7 +521,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=11 len=0 sql=\"/* tp=1 */ SELECT $1::int\""),
                         eq(&"planner_hook\tstart\tloc=11 len=0 sql=\"/* tp=1 */ SELECT $1::int\""),
@@ -542,7 +532,7 @@ mod tests {
         }
 
         // 2. Leading comment + trailing semicolon.
-        super::clear_trace(filename);
+        trace.clear();
         client.query("/* tp=1 */ SELECT $1::int;", &[&1i32])?;
         std::cfg_select! {
             any(
@@ -553,7 +543,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=25 sql=\"/* tp=1 */ SELECT $1::int;\""),
                         eq(&"planner_hook\tstart\tloc=0 len=25 sql=\"/* tp=1 */ SELECT $1::int;\""),
@@ -563,7 +553,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=11 len=14 sql=\"/* tp=1 */ SELECT $1::int;\""),
                         eq(&"planner_hook\tstart\tloc=11 len=14 sql=\"/* tp=1 */ SELECT $1::int;\""),
@@ -574,10 +564,10 @@ mod tests {
         }
 
         // 3. Trailing comment before semicolon.
-        super::clear_trace(filename);
+        trace.clear();
         client.query("SELECT $1::int /* tp=1 */;", &[&1i32])?;
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(
                     &"post_parse_analyze_hook\tstart\tloc=0 len=25 sql=\"SELECT $1::int /* tp=1 */;\""
@@ -588,10 +578,10 @@ mod tests {
         )?;
 
         // 4. Trailing comment after semicolon.
-        super::clear_trace(filename);
+        trace.clear();
         client.query("SELECT $1::int; /* tp=1 */", &[&1i32])?;
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(
                     &"post_parse_analyze_hook\tstart\tloc=0 len=14 sql=\"SELECT $1::int; /* tp=1 */\""
@@ -608,14 +598,13 @@ mod tests {
     /// `loc=0 len=0` signals that the statement extends from index 0 through EOF.
     #[pgrx::pg_test]
     fn single_statement_no_semicolon() -> Result<()> {
-        let filename = "single_statement_no_semicolon";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1")?;
 
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(&"post_parse_analyze_hook\tstart\tloc=0 len=0 sql=\"SELECT 1\""),
                 eq(&"planner_hook\tstart\tloc=0 len=0 sql=\"SELECT 1\""),
@@ -630,14 +619,13 @@ mod tests {
     /// `loc=0 len=0` indicates the statement and its comment extend to EOF.
     #[pgrx::pg_test]
     fn trailing_comment_no_semicolon() -> Result<()> {
-        let filename = "trailing_comment_no_semicolon";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1 /* tp=1 */")?;
 
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(&"post_parse_analyze_hook\tstart\tloc=0 len=0 sql=\"SELECT 1 /* tp=1 */\""),
                 eq(&"planner_hook\tstart\tloc=0 len=0 sql=\"SELECT 1 /* tp=1 */\""),
@@ -654,9 +642,8 @@ mod tests {
     ///   - v13–17 `loc=9 len=0` begins just after the semicolon. Crucially, `len=0` means it goes until EOF.
     #[pgrx::pg_test]
     fn batch_final_statement_no_semicolon() -> Result<()> {
-        let filename = "batch_final_statement_no_semicolon";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1; SELECT 2")?;
 
@@ -669,7 +656,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; SELECT 2\""),
                         eq(&"planner_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; SELECT 2\""),
@@ -682,7 +669,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; SELECT 2\""),
                         eq(&"planner_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; SELECT 2\""),
@@ -707,9 +694,8 @@ mod tests {
     ///   - v13–17 `loc=11 len=9` begins just after the second semicolon.
     #[pgrx::pg_test]
     fn multiple_consecutive_semicolons() -> Result<()> {
-        let filename = "multiple_consecutive_semicolons";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1 ;; SELECT 2;")?;
 
@@ -722,7 +708,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=9 sql=\"SELECT 1 ;; SELECT 2;\""),
                         eq(&"planner_hook\tstart\tloc=0 len=9 sql=\"SELECT 1 ;; SELECT 2;\""),
@@ -735,7 +721,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=9 sql=\"SELECT 1 ;; SELECT 2;\""),
                         eq(&"planner_hook\tstart\tloc=0 len=9 sql=\"SELECT 1 ;; SELECT 2;\""),
@@ -761,9 +747,8 @@ mod tests {
     ///   - v13–17: `loc=16 len=13` starts right after the first semicolon, covering ` SELECT 2 \t  `.
     #[pgrx::pg_test]
     fn whitespace_before_semicolon() -> Result<()> {
-        let filename = "whitespace_before_semicolon";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1   \t\n  ; SELECT 2 \t  ;")?;
 
@@ -776,7 +761,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=15 sql=\"SELECT 1   \\t\\n  ; SELECT 2 \\t  ;\""),
                         eq(&"planner_hook\tstart\tloc=0 len=15 sql=\"SELECT 1   \\t\\n  ; SELECT 2 \\t  ;\""),
@@ -789,7 +774,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=15 sql=\"SELECT 1   \\t\\n  ; SELECT 2 \\t  ;\""),
                         eq(&"planner_hook\tstart\tloc=0 len=15 sql=\"SELECT 1   \\t\\n  ; SELECT 2 \\t  ;\""),
@@ -812,9 +797,8 @@ mod tests {
     /// - v13–17: `loc=1 len=9` starts just after the first semicolon, covering ` SELECT 1`.
     #[pgrx::pg_test]
     fn leading_semicolon() -> Result<()> {
-        let filename = "leading_semicolon";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("; SELECT 1;")?;
 
@@ -827,7 +811,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=1 len=9 sql=\"; SELECT 1;\""),
                         eq(&"planner_hook\tstart\tloc=1 len=9 sql=\"; SELECT 1;\""),
@@ -837,7 +821,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=2 len=8 sql=\"; SELECT 1;\""),
                         eq(&"planner_hook\tstart\tloc=2 len=8 sql=\"; SELECT 1;\""),
@@ -859,9 +843,8 @@ mod tests {
     ///   - v13–17: `loc=29 len=9` starts just after the middle semicolon.
     #[pgrx::pg_test]
     fn comment_only_statement_between_statements() -> Result<()> {
-        let filename = "comment_only_statement_between_statements";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1; /* comment only */; SELECT 2;")?;
 
@@ -874,7 +857,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; /* comment only */; SELECT 2;\""
@@ -899,7 +882,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; /* comment only */; SELECT 2;\""
@@ -933,9 +916,8 @@ mod tests {
     /// - v13–17: `loc=0 len=21` includes the multiline comment within the slice.
     #[pgrx::pg_test]
     fn multiline_comment_leading() -> Result<()> {
-        let filename = "multiline_comment_leading";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("/*\n tp=1\n */ SELECT 1;")?;
 
@@ -948,7 +930,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=21 sql=\"/*\\n tp=1\\n */ SELECT 1;\""
@@ -960,7 +942,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=13 len=8 sql=\"/*\\n tp=1\\n */ SELECT 1;\""
@@ -981,14 +963,13 @@ mod tests {
     /// in the statement body: `loc=0 len=21` covers `SELECT 1` plus the comment.
     #[pgrx::pg_test]
     fn multiline_comment_trailing() -> Result<()> {
-        let filename = "multiline_comment_trailing";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1 /*\n tp=1\n */;")?;
 
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(
                     &"post_parse_analyze_hook\tstart\tloc=0 len=21 sql=\"SELECT 1 /*\\n tp=1\\n */;\""
@@ -1005,14 +986,13 @@ mod tests {
     /// 36 characters up to the semicolon in all Postgres versions.
     #[pgrx::pg_test]
     fn cte_with_opt_with_clause() -> Result<()> {
-        let filename = "cte_with_opt_with_clause";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("WITH t AS (SELECT 1) SELECT * FROM t;")?;
 
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(
                     &"post_parse_analyze_hook\tstart\tloc=0 len=36 sql=\"WITH t AS (SELECT 1) SELECT * FROM t;\""
@@ -1037,16 +1017,15 @@ mod tests {
     ///   - v17+: Adds `ExplainOneQuery_hook` (`loc=0 len=0`) between inner parse analysis and planning.
     #[pgrx::pg_test]
     fn explain_statement() -> Result<()> {
-        let filename = "explain_statement";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("EXPLAIN SELECT 1;")?;
 
         std::cfg_select! {
             feature = "pg13" => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=16 sql=\"EXPLAIN SELECT 1;\""),
                         eq(&"ProcessUtility_hook\tstart\tloc=0 len=16 sql=\"EXPLAIN SELECT 1;\""),
@@ -1057,7 +1036,7 @@ mod tests {
             }
             any(feature = "pg14", feature = "pg15", feature = "pg16") => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=16 sql=\"EXPLAIN SELECT 1;\""),
                         eq(&"ProcessUtility_hook\tstart\tloc=0 len=16 sql=\"EXPLAIN SELECT 1;\""),
@@ -1069,7 +1048,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=16 sql=\"EXPLAIN SELECT 1;\""),
                         eq(&"ProcessUtility_hook\tstart\tloc=0 len=16 sql=\"EXPLAIN SELECT 1;\""),
@@ -1091,14 +1070,13 @@ mod tests {
     /// `loc=0 len=24` spans the characters up to the terminating semicolon in all versions.
     #[pgrx::pg_test]
     fn do_procedural_block() -> Result<()> {
-        let filename = "do_procedural_block";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("DO $$ BEGIN NULL; END $$;")?;
 
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(
                     &"post_parse_analyze_hook\tstart\tloc=0 len=24 sql=\"DO $$ BEGIN NULL; END $$;\""
@@ -1114,14 +1092,13 @@ mod tests {
     /// `loc=0 len=0` indicates the utility statement spans from index 0 to EOF.
     #[pgrx::pg_test]
     fn utility_statement_no_semicolon() -> Result<()> {
-        let filename = "utility_statement_no_semicolon";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("CREATE TEMP TABLE t_no_semi (id int)")?;
 
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(
                     &"post_parse_analyze_hook\tstart\tloc=0 len=0 sql=\"CREATE TEMP TABLE t_no_semi (id int)\""
@@ -1141,9 +1118,8 @@ mod tests {
     ///   - v13–17: `loc=9 len=0` starts just after the semicolon.
     #[pgrx::pg_test]
     fn query_then_utility_no_semicolon() -> Result<()> {
-        let filename = "query_then_utility_no_semicolon";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("SELECT 1; CREATE TEMP TABLE t_q_u (id int)")?;
 
@@ -1156,7 +1132,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; CREATE TEMP TABLE t_q_u (id int)\""
@@ -1178,7 +1154,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; CREATE TEMP TABLE t_q_u (id int)\""
@@ -1211,9 +1187,8 @@ mod tests {
     ///   - v13–17: `loc=33 len=0` starts just after the semicolon.
     #[pgrx::pg_test]
     fn utility_then_query_no_semicolon() -> Result<()> {
-        let filename = "utility_then_query_no_semicolon";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("CREATE TEMP TABLE t_u_q (id int); SELECT 1")?;
 
@@ -1226,7 +1201,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=32 sql=\"CREATE TEMP TABLE t_u_q (id int); SELECT 1\""
@@ -1248,7 +1223,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=32 sql=\"CREATE TEMP TABLE t_u_q (id int); SELECT 1\""
@@ -1280,9 +1255,8 @@ mod tests {
     /// - `COMMIT`: Handled by `ProcessUtility_hook` with `len=0`.
     #[pgrx::pg_test]
     fn transaction_commands_no_final_semicolon() -> Result<()> {
-        let filename = "transaction_commands_no_final_semicolon";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         client.simple_query("BEGIN; SELECT 1; COMMIT")?;
 
@@ -1295,7 +1269,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=5 sql=\"BEGIN; SELECT 1; COMMIT\""),
                         eq(&"ProcessUtility_hook\tstart\tloc=0 len=5 sql=\"BEGIN; SELECT 1; COMMIT\""),
@@ -1309,7 +1283,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(&"post_parse_analyze_hook\tstart\tloc=0 len=5 sql=\"BEGIN; SELECT 1; COMMIT\""),
                         eq(&"ProcessUtility_hook\tstart\tloc=0 len=5 sql=\"BEGIN; SELECT 1; COMMIT\""),
@@ -1333,9 +1307,8 @@ mod tests {
     /// - Statement 2 never enters `ExecutorStart_hook`, and Statement 3 is never reached.
     #[pgrx::pg_test]
     fn multi_statement_batch_planning_error_offsets() -> Result<()> {
-        let filename = "multi_statement_batch_planning_error_offsets";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         assert_that!(
             client.simple_query("SELECT 1; SELECT 1 / 0; SELECT 2;"),
@@ -1353,7 +1326,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; SELECT 1 / 0; SELECT 2;\""
@@ -1371,7 +1344,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; SELECT 1 / 0; SELECT 2;\""
@@ -1398,9 +1371,8 @@ mod tests {
     /// before `post_parse_analyze_hook`, `planner_hook`, or `ExecutorStart_hook` can execute.
     #[pgrx::pg_test]
     fn multi_statement_batch_syntax_error_bypasses_all_pipelines() -> Result<()> {
-        let filename = "multi_statement_batch_syntax_error_bypasses_all_pipelines";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         assert_that!(
             client.simple_query("SELECT 1; blah; SELECT 2;"),
@@ -1409,7 +1381,7 @@ mod tests {
 
         client.check_connection()?;
 
-        verify_that!(pipeline_starts(filename), is_empty())
+        verify_that!(pipeline_starts(&trace), is_empty())
     }
 
     /// Verifies offsets in a multi-statement batch when an intermediate statement fails during parse analysis.
@@ -1419,9 +1391,8 @@ mod tests {
     /// - Statement 3 is never reached.
     #[pgrx::pg_test]
     fn multi_statement_batch_parse_error_offsets() -> Result<()> {
-        let filename = "multi_statement_batch_parse_error_offsets";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         assert_that!(
             client.simple_query("SELECT 1; SELECT * FROM non_existent_table; SELECT 2;"),
@@ -1431,7 +1402,7 @@ mod tests {
         client.check_connection()?;
 
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(
                     &"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; SELECT * FROM non_existent_table; SELECT 2;\""
@@ -1453,11 +1424,10 @@ mod tests {
     /// - Statement 3 is never reached.
     #[pgrx::pg_test]
     fn multi_statement_batch_runtime_error_offsets() -> Result<()> {
-        let filename = "multi_statement_batch_runtime_error_offsets";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query("CREATE TEMP TABLE t_err_offsets (value) AS VALUES (0)")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         assert_that!(
             client.simple_query("SELECT 1; SELECT 1 / value FROM t_err_offsets; SELECT 2;"),
@@ -1475,7 +1445,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; SELECT 1 / value FROM t_err_offsets; SELECT 2;\""
@@ -1500,7 +1470,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    pipeline_starts(filename),
+                    pipeline_starts(&trace),
                     elements_are![
                         eq(
                             &"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; SELECT 1 / value FROM t_err_offsets; SELECT 2;\""
@@ -1533,11 +1503,11 @@ mod tests {
     /// batch offsets cleanly across statements.
     #[pgrx::pg_test]
     fn executor_end_preserves_statement_offsets() -> Result<()> {
-        let filename = "executor_end_preserves_statement_offsets";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
-        let execution_starts = |file: &str| -> Vec<&'static str> {
-            super::read_trace_rows(file)
+        let execution_starts = |trace: &super::Trace| -> Vec<&'static str> {
+            trace
+                .read_rows()
                 .into_iter()
                 .filter_map(|row| {
                     let details = row
@@ -1560,17 +1530,17 @@ mod tests {
                 .collect()
         };
 
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT 1;")?;
         verify_that!(
-            execution_starts(filename),
+            execution_starts(&trace),
             elements_are![
                 eq(&"ExecutorStart_hook\tloc=0 len=8 sql=\"SELECT 1;\""),
                 eq(&"ExecutorEnd_hook\tloc=0 len=8 sql=\"SELECT 1;\""),
             ]
         )?;
 
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SET work_mem = '16MB'; SELECT 1; SELECT 2;")?;
         std::cfg_select! {
             any(
@@ -1581,7 +1551,7 @@ mod tests {
                 feature = "pg17",
             ) => {
                 verify_that!(
-                    execution_starts(filename),
+                    execution_starts(&trace),
                     elements_are![
                         eq(&"ProcessUtility_hook\tloc=0 len=21 sql=\"SET work_mem = '16MB'; SELECT 1; SELECT 2;\""),
                         eq(&"ExecutorStart_hook\tloc=22 len=9 sql=\"SET work_mem = '16MB'; SELECT 1; SELECT 2;\""),
@@ -1593,7 +1563,7 @@ mod tests {
             }
             _ => {
                 verify_that!(
-                    execution_starts(filename),
+                    execution_starts(&trace),
                     elements_are![
                         eq(&"ProcessUtility_hook\tloc=0 len=21 sql=\"SET work_mem = '16MB'; SELECT 1; SELECT 2;\""),
                         eq(&"ExecutorStart_hook\tloc=23 len=8 sql=\"SET work_mem = '16MB'; SELECT 1; SELECT 2;\""),
@@ -1610,13 +1580,12 @@ mod tests {
     /// tails after `stmt_location + stmt_len` without forming an implicit transaction block.
     #[pgrx::pg_test]
     fn trailing_line_comment_and_empty_semicolons() -> Result<()> {
-        let filename = "trailing_line_comment_and_empty_semicolons";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT 1; -- note")?;
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(&"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; -- note\""),
                 eq(&"planner_hook\tstart\tloc=0 len=8 sql=\"SELECT 1; -- note\""),
@@ -1624,17 +1593,18 @@ mod tests {
             ]
         )?;
 
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT 1;;")?;
         verify_that!(
-            pipeline_starts(filename),
+            pipeline_starts(&trace),
             elements_are![
                 eq(&"post_parse_analyze_hook\tstart\tloc=0 len=8 sql=\"SELECT 1;;\""),
                 eq(&"planner_hook\tstart\tloc=0 len=8 sql=\"SELECT 1;;\""),
                 eq(&"ExecutorStart_hook\tstart\tloc=0 len=8 sql=\"SELECT 1;;\""),
             ]
         )?;
-        let exec_tx_blocks: Vec<&'static str> = super::read_trace_rows(filename)
+        let exec_tx_blocks: Vec<&'static str> = trace
+            .read_rows()
             .into_iter()
             .filter(|row| row.hook == "ExecutorStart_hook" && row.phase == "start")
             .map(|row| row.tx_block)
@@ -1646,9 +1616,8 @@ mod tests {
     /// error (`1 / 0`), which fails inside `planner_hook` before `ExecutorStart_hook` runs.
     #[pgrx::pg_test]
     fn leading_comment_before_constant_folding_planning_error() -> Result<()> {
-        let filename = "leading_comment_before_constant_folding_planning_error";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         assert_that!(
             client.simple_query("/* tp=1 */ SELECT 1 / 0;"),
@@ -1656,25 +1625,25 @@ mod tests {
         );
         client.check_connection()?;
 
-        let events: Vec<(&'static str, &'static str, &'static str)> =
-            super::read_trace_rows(filename)
-                .into_iter()
-                .map(|row| {
-                    let detail = match (row.hook, row.phase) {
-                        ("post_parse_analyze_hook" | "planner_hook", "start") => row
-                            .details
-                            .find("loc=")
-                            .map_or(row.details, |i| &row.details[i..]),
-                        ("emit_log_hook", _) => row
-                            .details
-                            .split_once("sqlstate=")
-                            .and_then(|(_, rest)| rest.split_once(' '))
-                            .map_or("", |(s, _)| s),
-                        _ => "",
-                    };
-                    (row.hook, row.phase, detail)
-                })
-                .collect();
+        let events: Vec<(&'static str, &'static str, &'static str)> = trace
+            .read_rows()
+            .into_iter()
+            .map(|row| {
+                let detail = match (row.hook, row.phase) {
+                    ("post_parse_analyze_hook" | "planner_hook", "start") => row
+                        .details
+                        .find("loc=")
+                        .map_or(row.details, |i| &row.details[i..]),
+                    ("emit_log_hook", _) => row
+                        .details
+                        .split_once("sqlstate=")
+                        .and_then(|(_, rest)| rest.split_once(' '))
+                        .map_or("", |(s, _)| s),
+                    _ => "",
+                };
+                (row.hook, row.phase, detail)
+            })
+            .collect();
 
         std::cfg_select! {
             any(
@@ -1716,11 +1685,11 @@ mod tests {
     /// `ProcessUtility` (before `ProcessUtility_hook` returns).
     #[pgrx::pg_test]
     fn leading_comment_before_failing_set_and_begin() -> Result<()> {
-        let filename = "leading_comment_before_failing_set_and_begin";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         let extract_events = || -> Vec<(&'static str, &'static str, &'static str)> {
-            super::read_trace_rows(filename)
+            trace
+                .read_rows()
                 .into_iter()
                 .filter(|row| {
                     matches!(
@@ -1751,7 +1720,7 @@ mod tests {
 
         // 1. Failing SET at start of batch: emit_log_hook fires before ProcessUtility_hook returns,
         //    and SELECT 1 never runs.
-        super::clear_trace(filename);
+        trace.clear();
         let sql_set = "/* tp=1 */ SET work_mem = 'invalid'; SELECT 1;";
         assert_that!(client.simple_query(sql_set), err(anything()));
         client.check_connection()?;
@@ -1788,7 +1757,7 @@ mod tests {
 
         // 2. Failing BEGIN mid-batch: SELECT 1 completes, then BEGIN enters ProcessUtility_hook
         //    and fails with 25001 before returning.
-        super::clear_trace(filename);
+        trace.clear();
         let sql_begin = "SELECT 1; /* tp=2 */ BEGIN ISOLATION LEVEL SERIALIZABLE;";
         assert_that!(client.simple_query(sql_begin), err(anything()));
         client.check_connection()?;

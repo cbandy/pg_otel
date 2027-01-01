@@ -8,9 +8,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn syntax_error_bypasses_all_analyze_and_plan_hooks() -> Result<()> {
-        let filename = "syntax_error_bypasses_all_analyze_and_plan_hooks";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         assert_that!(client.simple_query("blah"), err(anything()));
 
@@ -18,7 +17,7 @@ mod tests {
         client.check_connection()?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // ERROR: syntax error at or near "blah"
                 eq(&("xact_callback", "ABORT")),
@@ -28,9 +27,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn analysis_error_skips_post_parse_analyze() -> Result<()> {
-        let filename = "analysis_error_skips_post_parse_analyze";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         assert_that!(
             client.simple_query("SELECT * FROM non_existent_table"),
@@ -42,7 +40,7 @@ mod tests {
 
         // post_parse_analyze is skipped because error happens during analysis (transformation).
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("emit_log_hook", "entry")), // ERROR: relation does not exist
@@ -53,9 +51,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn planning_error_aborts_without_executor() -> Result<()> {
-        let filename = "planning_error_aborts_without_executor";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
 
@@ -63,7 +60,7 @@ mod tests {
         client.check_connection()?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("post_parse_analyze_hook", "start")),
@@ -77,14 +74,13 @@ mod tests {
 
     #[pgrx::pg_test]
     fn runtime_error_aborts_without_executor_finish() -> Result<()> {
-        let filename = "runtime_error_aborts_without_executor_finish";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // Create table with data so division by zero occurs at execution time rather than planning time
         client.simple_query("CREATE TEMP TABLE t_err (value) AS VALUES (0)")?;
 
         // Clear trace file before running error query
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("SELECT 1 / value FROM t_err"),
             err(anything())
@@ -94,7 +90,7 @@ mod tests {
         client.check_connection()?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("post_parse_analyze_hook", "start")),
@@ -114,8 +110,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn empty_query_skips_execution_pipeline() -> Result<()> {
-        let filename = "empty_query_skips_execution_pipeline";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         for sql in [
             "",
@@ -124,11 +119,11 @@ mod tests {
         ] {
             scoped_trace!("{sql:?}");
 
-            super::clear_trace(filename);
+            trace.clear();
             let _ = client.simple_query(sql)?;
 
             verify_that!(
-                super::read_trace(filename),
+                trace.read(),
                 elements_are![
                     eq(&("emit_log_hook", "entry")), // LOG: statement
                     eq(&("xact_callback", "PRE_COMMIT")),
@@ -142,9 +137,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn simple_query_batch_planning_error_on_second_statement() -> Result<()> {
-        let filename = "simple_query_batch_planning_error_on_second_statement";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         assert_that!(
             client.simple_query("SELECT 1; SELECT 1 / 0; SELECT 2"),
@@ -154,7 +148,7 @@ mod tests {
         client.check_connection()?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 // Statement 1: SELECT 1 executes fully and commits
@@ -185,9 +179,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn simple_query_batch_syntax_error_aborts_entire_batch() -> Result<()> {
-        let filename = "simple_query_batch_syntax_error_aborts_entire_batch";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         assert_that!(
             client.simple_query("SELECT 1; blah; SELECT 2"),
@@ -198,7 +191,7 @@ mod tests {
 
         // raw_parser parses the entire batch upfront; syntax error aborts before statement 1 starts
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // ERROR: syntax error at or near "blah"
                 eq(&("xact_callback", "ABORT")),
@@ -208,9 +201,8 @@ mod tests {
 
     #[pgrx::pg_test]
     fn simple_query_batch_analysis_error_on_second_statement() -> Result<()> {
-        let filename = "simple_query_batch_analysis_error_on_second_statement";
-        let mut client = super::setup_test(filename);
-        super::clear_trace(filename);
+        super::setup_test!(mut client, trace);
+        trace.clear();
 
         assert_that!(
             client.simple_query("SELECT 1; SELECT * FROM non_existent_table; SELECT 2"),
@@ -220,7 +212,7 @@ mod tests {
         client.check_connection()?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 // Statement 1 executes fully and commits
@@ -248,11 +240,10 @@ mod tests {
 
     #[pgrx::pg_test]
     fn simple_query_batch_runtime_error_on_second_statement() -> Result<()> {
-        let filename = "simple_query_batch_runtime_error_on_second_statement";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query("CREATE TEMP TABLE t_err_batch (value) AS VALUES (0)")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         assert_that!(
             client.simple_query("SELECT 1; SELECT 1 / value FROM t_err_batch; SELECT 2"),
@@ -262,7 +253,7 @@ mod tests {
         client.check_connection()?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 // Statement 1 executes fully and commits
@@ -299,14 +290,13 @@ mod tests {
 
     #[pgrx::pg_test]
     fn executor_start_permission_error_skips_executor_end() -> Result<()> {
-        let filename = "executor_start_permission_error_skips_executor_end";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query("BEGIN")?;
         client.simple_query("CREATE ROLE r_no_perm NOSUPERUSER")?;
         client.simple_query("CREATE TEMP TABLE t_no_perm (id int)")?;
         client.simple_query("SET LOCAL ROLE r_no_perm")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         assert_that!(
             client.simple_query("SELECT * FROM t_no_perm"),
@@ -316,11 +306,11 @@ mod tests {
         );
         client.check_connection()?;
 
-        let trace = super::read_trace(filename);
+        let events = trace.read();
         client.simple_query("ROLLBACK")?;
 
         verify_that!(
-            trace,
+            events,
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("post_parse_analyze_hook", "start")),
@@ -336,18 +326,17 @@ mod tests {
 
     #[pgrx::pg_test]
     fn plpgsql_exception_skips_inner_executor_end_then_finishes_outer_utility() -> Result<()> {
-        let filename = "plpgsql_exception_skips_inner_executor_end_then_finishes_outer_utility";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query("CREATE TEMP TABLE t_exc_err (value) AS VALUES (0)")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query(
             "DO $$ BEGIN PERFORM 1 / value FROM t_exc_err; EXCEPTION WHEN division_by_zero THEN END $$",
         )?;
 
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 // DO
@@ -430,8 +419,9 @@ mod tests {
         Some((sub_id?, parent_sub_id?))
     }
 
-    fn subxact_lifecycle(filename: &str) -> Vec<SubxactLifecycleEvent> {
-        super::read_trace_rows(filename)
+    fn subxact_lifecycle(trace: &super::Trace) -> Vec<SubxactLifecycleEvent> {
+        trace
+            .read_rows()
             .into_iter()
             .filter_map(|row| {
                 let subxid: u32 = row.tx_subxid.parse().ok()?;
@@ -499,8 +489,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn plpgsql_exception_inside_outer_select_preserves_outer_executor_and_subxid() -> Result<()> {
-        let filename = "plpgsql_exception_inside_outer_select_preserves_outer_executor_and_subxid";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE TEMP TABLE t_exc_fn (value) AS VALUES (0); \
@@ -513,11 +502,11 @@ mod tests {
                  RETURN 99; \
              END; $$;",
         )?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query("SELECT fn_exc_catch()")?;
 
-        let events = subxact_lifecycle(filename);
+        let events = subxact_lifecycle(&trace);
         let qds: Vec<&'static str> = events
             .iter()
             .filter_map(|e| match e {
@@ -622,11 +611,10 @@ mod tests {
 
     #[pgrx::pg_test]
     fn plpgsql_exception_inside_do_runs_post_exception_queries_before_utility_end() -> Result<()> {
-        let filename = "plpgsql_exception_inside_do_runs_post_exception_queries_before_utility_end";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query("CREATE TEMP TABLE t_exc_do (value) AS VALUES (0)")?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query(
             "DO $$ \
@@ -641,7 +629,7 @@ mod tests {
              END $$",
         )?;
 
-        let events = subxact_lifecycle(filename);
+        let events = subxact_lifecycle(&trace);
         let qds: Vec<&'static str> = events
             .iter()
             .filter_map(|e| match e {
@@ -760,8 +748,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn nested_plpgsql_exceptions_inside_outer_select_unwind_only_inner_subxid() -> Result<()> {
-        let filename = "nested_plpgsql_exceptions_inside_outer_select_unwind_only_inner_subxid";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE TEMP TABLE t_exc_nested (value) AS VALUES (0); \
@@ -785,11 +772,11 @@ mod tests {
                  RETURN 1; \
              END; $$;",
         )?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query("SELECT fn_exc_nested()")?;
 
-        let events = subxact_lifecycle(filename);
+        let events = subxact_lifecycle(&trace);
         let qds: Vec<&'static str> = events
             .iter()
             .filter_map(|e| match e {
@@ -951,8 +938,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn plpgsql_exception_inside_savepoint_preserves_savepoint_and_outer_select() -> Result<()> {
-        let filename = "plpgsql_exception_inside_savepoint_preserves_savepoint_and_outer_select";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE TEMP TABLE t_exc_sp (value) AS VALUES (0); \
@@ -965,14 +951,14 @@ mod tests {
                  RETURN 99; \
              END; $$;",
         )?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query("BEGIN")?;
         client.simple_query("SAVEPOINT s1")?;
         client.simple_query("SELECT fn_exc_sp_catch()")?;
         client.simple_query("COMMIT")?;
 
-        let events = subxact_lifecycle(filename);
+        let events = subxact_lifecycle(&trace);
         let qds: Vec<&'static str> = events
             .iter()
             .filter_map(|e| match e {
@@ -1119,8 +1105,11 @@ mod tests {
         )
     }
 
-    fn emit_log_and_xact_events(filename: &str) -> Vec<(&'static str, &'static str, &'static str)> {
-        super::read_trace_rows(filename)
+    fn emit_log_and_xact_events(
+        trace: &super::Trace,
+    ) -> Vec<(&'static str, &'static str, &'static str)> {
+        trace
+            .read_rows()
             .into_iter()
             .filter_map(|row| match row.hook {
                 "emit_log_hook" => {
@@ -1138,8 +1127,7 @@ mod tests {
     fn emit_log_hook_respects_log_min_messages() -> Result<()> {
         use pgrx::pg_sys;
 
-        let filename = "emit_log_hook_respects_log_min_messages";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         let raise_block = "DO $$
              BEGIN
@@ -1151,11 +1139,11 @@ mod tests {
 
         // Case 1: log_min_messages = 'notice' passes LOG, NOTICE, WARNING, and ERROR to emit_log_hook.
         client.simple_query("SET log_min_messages = 'notice'")?;
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(client.simple_query(raise_block), err(anything()));
         client.check_connection()?;
         verify_that!(
-            emit_log_and_xact_events(filename),
+            emit_log_and_xact_events(&trace),
             elements_are![
                 eq(&("emit_log_hook", &*pg_sys::LOG.to_string(), "00000")),
                 eq(&("emit_log_hook", &*pg_sys::NOTICE.to_string(), "00000")),
@@ -1167,11 +1155,11 @@ mod tests {
 
         // Case 2: log_min_messages = 'warning' (default) suppresses NOTICE.
         client.simple_query("SET log_min_messages = 'warning'")?;
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(client.simple_query(raise_block), err(anything()));
         client.check_connection()?;
         verify_that!(
-            emit_log_and_xact_events(filename),
+            emit_log_and_xact_events(&trace),
             elements_are![
                 eq(&("emit_log_hook", &*pg_sys::LOG.to_string(), "00000")),
                 eq(&("emit_log_hook", &*pg_sys::WARNING.to_string(), "01000")),
@@ -1182,11 +1170,11 @@ mod tests {
 
         // Case 3: log_min_messages = 'error' suppresses NOTICE and WARNING.
         client.simple_query("SET log_min_messages = 'error'")?;
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(client.simple_query(raise_block), err(anything()));
         client.check_connection()?;
         verify_that!(
-            emit_log_and_xact_events(filename),
+            emit_log_and_xact_events(&trace),
             elements_are![
                 eq(&("emit_log_hook", &*pg_sys::LOG.to_string(), "00000")),
                 eq(&("emit_log_hook", &*pg_sys::PGERROR.to_string(), "P0001")),
@@ -1196,11 +1184,11 @@ mod tests {
 
         // Case 4: log_min_messages = 'log' keeps LOG (ranks above ERROR) while suppressing ERROR!
         client.simple_query("SET log_min_messages = 'log'")?;
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(client.simple_query(raise_block), err(anything()));
         client.check_connection()?;
         verify_that!(
-            emit_log_and_xact_events(filename),
+            emit_log_and_xact_events(&trace),
             elements_are![
                 eq(&("emit_log_hook", &*pg_sys::LOG.to_string(), "00000")),
                 eq(&("xact_callback", "ABORT", "")),
@@ -1209,52 +1197,51 @@ mod tests {
 
         // Pre-executor syntax errors under 'log' run start_xact_command() before pg_parse_query(),
         // and fail before log_statement runs, so only xact_callback(ABORT) fires with no emit_log_hook.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(client.simple_query("SELECT FROM"), err(anything()));
         client.check_connection()?;
         verify_that!(
-            emit_log_and_xact_events(filename),
+            emit_log_and_xact_events(&trace),
             elements_are![eq(&("xact_callback", "ABORT", ""))]
         )?;
 
         // Case 5: log_min_messages = 'fatal' suppresses both LOG and ERROR from emit_log_hook.
         client.simple_query("SET log_min_messages = 'fatal'")?;
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(client.simple_query(raise_block), err(anything()));
         client.check_connection()?;
         verify_that!(
-            emit_log_and_xact_events(filename),
+            emit_log_and_xact_events(&trace),
             elements_are![eq(&("xact_callback", "ABORT", ""))]
         )?;
 
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(client.simple_query("SELECT 1 / 0"), err(anything()));
         client.check_connection()?;
         verify_that!(
-            emit_log_and_xact_events(filename),
+            emit_log_and_xact_events(&trace),
             elements_are![eq(&("xact_callback", "ABORT", ""))]
         )?;
 
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(client.simple_query("SELECT FROM"), err(anything()));
         client.check_connection()?;
         verify_that!(
-            emit_log_and_xact_events(filename),
+            emit_log_and_xact_events(&trace),
             elements_are![eq(&("xact_callback", "ABORT", ""))]
         )
     }
 
     #[pgrx::pg_test]
     fn do_block_syntax_analysis_and_planning_errors() -> Result<()> {
-        let filename = "do_block_syntax_analysis_and_planning_errors";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         // Outer syntax error: fails in raw_parser before ProcessUtility_hook runs.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(client.simple_query("DO $$"), err(anything()));
         client.check_connection()?;
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // ERROR: unterminated dollar-quoted string
                 eq(&("xact_callback", "ABORT")),
@@ -1262,14 +1249,14 @@ mod tests {
         )?;
 
         // PL/pgSQL compile-time syntax error: inside ProcessUtility_hook(DO), skips inner pipeline hooks.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("DO $$ BEGIN blah; END $$"),
             err(anything())
         );
         client.check_connection()?;
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("post_parse_analyze_hook", "start")),
@@ -1283,14 +1270,14 @@ mod tests {
         // Dynamic SQL syntax error: inside ProcessUtility_hook(DO). PL/pgSQL analyzes and plans
         // the `'blah'` expression first (evaluated via simple-expression path without ExecutorStart),
         // then raw_parser fails on `'blah'`.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("DO $$ BEGIN EXECUTE 'blah'; END $$"),
             err(anything())
         );
         client.check_connection()?;
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("post_parse_analyze_hook", "start")),
@@ -1306,14 +1293,14 @@ mod tests {
         )?;
 
         // Analysis error (direct): inside ProcessUtility_hook(DO), skips inner pipeline hooks.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("DO $$ BEGIN PERFORM * FROM non_existent_table; END $$"),
             err(anything())
         );
         client.check_connection()?;
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("post_parse_analyze_hook", "start")),
@@ -1326,14 +1313,14 @@ mod tests {
 
         // Analysis error (dynamic): analyzes/plans the string expression first, then fails
         // during analysis of the dynamic query.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("DO $$ BEGIN EXECUTE 'SELECT * FROM non_existent_table'; END $$"),
             err(anything())
         );
         client.check_connection()?;
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("post_parse_analyze_hook", "start")),
@@ -1350,14 +1337,14 @@ mod tests {
 
         // Planning error (direct): enters inner post_parse_analyze_hook and planner_hook inside
         // ProcessUtility_hook(DO), then fails before ExecutorStart_hook.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("DO $$ BEGIN PERFORM 1 / 0; END $$"),
             err(anything())
         );
         client.check_connection()?;
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("post_parse_analyze_hook", "start")),
@@ -1373,14 +1360,14 @@ mod tests {
 
         // Planning error (dynamic): analyzes/plans the string expression first, then enters
         // post_parse_analyze_hook and planner_hook for the dynamic query before failing.
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("DO $$ BEGIN EXECUTE 'SELECT 1 / 0'; END $$"),
             err(anything())
         );
         client.check_connection()?;
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("post_parse_analyze_hook", "start")),

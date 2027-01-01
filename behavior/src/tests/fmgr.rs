@@ -34,8 +34,9 @@ mod tests {
         Some((flinfo?, oid?, param))
     }
 
-    fn read_fmgr_events(filename: &str) -> Vec<FmgrEvent> {
-        super::read_trace_rows(filename)
+    fn read_fmgr_events(trace: &super::Trace) -> Vec<FmgrEvent> {
+        trace
+            .read_rows()
             .into_iter()
             .filter_map(|row| {
                 if row.hook == "fmgr_hook" {
@@ -55,8 +56,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn plain_functions_and_do_blocks_skip_fmgr_hook() -> Result<()> {
-        let filename = "fmgr_plain_functions_and_do_blocks";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE FUNCTION fn_fmgr_plain_plpgsql() RETURNS int LANGUAGE plpgsql AS $$ \
@@ -68,19 +68,18 @@ mod tests {
              SELECT x + 1; \
              $$;",
         )?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query("SELECT fn_fmgr_plain_plpgsql(), fn_fmgr_plain_sql(1)")?;
         client.simple_query("DO $$ BEGIN PERFORM 1; END $$")?;
 
-        let fmgr_events = read_fmgr_events(filename);
+        let fmgr_events = read_fmgr_events(&trace);
         verify_that!(fmgr_events, is_empty())
     }
 
     #[pgrx::pg_test]
     fn set_and_security_definer_functions_fire_fmgr_hook() -> Result<()> {
-        let filename = "fmgr_set_and_security_definer";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE FUNCTION fn_fmgr_set_plpgsql() RETURNS int LANGUAGE plpgsql \
@@ -104,10 +103,10 @@ mod tests {
         )?;
 
         // 1. PL/pgSQL function with SET fires fmgr_hook around nested execution inside outer ExecutorRun.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_fmgr_set_plpgsql()")?;
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")),
                 eq(&("post_parse_analyze_hook", "start")),
@@ -157,10 +156,10 @@ mod tests {
         )?;
 
         // 2. SECURITY DEFINER without SET also routes through fmgr_security_definer and fires fmgr_hook.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_fmgr_secdef()")?;
         verify_that!(
-            read_fmgr_events(filename),
+            read_fmgr_events(&trace),
             elements_are![
                 field!(FmgrEvent.phase, eq(&"START")),
                 field!(FmgrEvent.phase, eq(&"END")),
@@ -168,9 +167,9 @@ mod tests {
         )?;
 
         // 3. Plain simple SQL function is inlined (1 ExecutorStart, 0 fmgr_hook), whereas SET prevents inlining.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_fmgr_inlined_sql(v) FROM generate_series(1, 2) AS v")?;
-        let inlined_trace = super::read_trace(filename);
+        let inlined_trace = trace.read();
         verify_that!(
             inlined_trace
                 .iter()
@@ -178,11 +177,11 @@ mod tests {
                 .count(),
             eq(1)
         )?;
-        verify_that!(read_fmgr_events(filename), is_empty())?;
+        verify_that!(read_fmgr_events(&trace), is_empty())?;
 
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_fmgr_set_sql(v) FROM generate_series(1, 2) AS v")?;
-        let set_sql_trace = super::read_trace(filename);
+        let set_sql_trace = trace.read();
         verify_that!(
             set_sql_trace
                 .iter()
@@ -191,7 +190,7 @@ mod tests {
             eq(3) // 1 outer + 2 non-inlined SQL function invocations
         )?;
         verify_that!(
-            read_fmgr_events(filename),
+            read_fmgr_events(&trace),
             elements_are![
                 field!(FmgrEvent.phase, eq(&"START")),
                 field!(FmgrEvent.phase, eq(&"END")),
@@ -203,8 +202,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn call_procedure_and_triggers_with_set_fire_fmgr_hook() -> Result<()> {
-        let filename = "fmgr_call_and_triggers";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE PROCEDURE proc_fmgr_set() LANGUAGE plpgsql \
@@ -223,10 +221,10 @@ mod tests {
         )?;
 
         // 1. CALL procedure with SET fires fmgr_hook inside ProcessUtility_hook.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("CALL proc_fmgr_set()")?;
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")),
                 eq(&("post_parse_analyze_hook", "start")),
@@ -260,10 +258,10 @@ mod tests {
         )?;
 
         // 2. Row trigger with SET fires fmgr_hook once per row inside ExecutorRun_hook.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("INSERT INTO t_fmgr_trig VALUES (1), (2)")?;
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")),
                 eq(&("post_parse_analyze_hook", "start")),
@@ -305,9 +303,9 @@ mod tests {
              CREATE EVENT TRIGGER tr_fmgr_evt ON ddl_command_start \
              EXECUTE FUNCTION fn_fmgr_evt_trig();",
         )?;
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("CREATE TEMP TABLE t_fmgr_evt (id int)")?;
-        let evt_trace = super::read_trace(filename);
+        let evt_trace = trace.read();
         client.simple_query("DROP EVENT TRIGGER tr_fmgr_evt; DROP FUNCTION fn_fmgr_evt_trig()")?;
 
         verify_that!(
@@ -347,8 +345,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn fmgr_hook_guc_visibility_on_start_end_and_abort() -> Result<()> {
-        let filename = "fmgr_guc_visibility";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE FUNCTION fn_fmgr_guc_ok() RETURNS int LANGUAGE plpgsql \
@@ -370,10 +367,10 @@ mod tests {
         client.simple_query("SET behavior.guc_param = 'caller'")?;
 
         // 1. Normal return: START sees 'callee', END sees restored 'caller'.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_fmgr_guc_ok()")?;
         verify_that!(
-            read_fmgr_events(filename),
+            read_fmgr_events(&trace),
             elements_are![
                 all!(
                     field!(FmgrEvent.phase, eq(&"START")),
@@ -387,14 +384,14 @@ mod tests {
         )?;
 
         // 2. Error unwind: START sees 'callee_err', ABORT still sees 'callee_err' (restored on xact abort).
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("SELECT fn_fmgr_guc_err()"),
             err(anything())
         );
         client.check_connection()?;
         verify_that!(
-            read_fmgr_events(filename),
+            read_fmgr_events(&trace),
             elements_are![
                 all!(
                     field!(FmgrEvent.phase, eq(&"START")),
@@ -411,7 +408,7 @@ mod tests {
         client.simple_query("BEGIN")?;
         client.simple_query("CREATE ROLE r_fmgr_noperm NOSUPERUSER")?;
         client.simple_query("SET LOCAL ROLE r_fmgr_noperm")?;
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("SELECT fn_fmgr_suset_fail()"),
             err(predicate(|e: &postgres::Error| {
@@ -419,7 +416,7 @@ mod tests {
             }))
         );
         client.check_connection()?;
-        let events = read_fmgr_events(filename);
+        let events = read_fmgr_events(&trace);
         client.simple_query("ROLLBACK")?;
 
         verify_that!(events, is_empty())
@@ -427,8 +424,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn fmgr_hook_flinfo_identity_across_rows_siblings_and_recursion() -> Result<()> {
-        let filename = "fmgr_flinfo_identity";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE FUNCTION fn_fmgr_leaf() RETURNS int LANGUAGE plpgsql \
@@ -452,9 +448,9 @@ mod tests {
         )?;
 
         // 1. Multi-row: same flinfo pointer is reused across sequential calls at the same call site.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_fmgr_leaf() FROM generate_series(1, 3)")?;
-        let multi_row = read_fmgr_events(filename);
+        let multi_row = read_fmgr_events(&trace);
         assert_that!(multi_row, len(eq(6)));
         let p = multi_row[0].flinfo;
         let oid = multi_row[0].oid;
@@ -501,9 +497,9 @@ mod tests {
         )?;
 
         // 2. Sibling call sites in one SELECT receive distinct flinfo pointers.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_fmgr_leaf(), fn_fmgr_leaf()")?;
-        let siblings = read_fmgr_events(filename);
+        let siblings = read_fmgr_events(&trace);
         assert_that!(siblings, len(eq(4)));
         let p1 = siblings[0].flinfo;
         let p2 = siblings[2].flinfo;
@@ -539,9 +535,9 @@ mod tests {
         )?;
 
         // 3. Nested calls: distinct flinfo pointers in strict LIFO order (END sees caller's GUC).
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_fmgr_outer()")?;
-        let nested = read_fmgr_events(filename);
+        let nested = read_fmgr_events(&trace);
         assert_that!(nested, len(eq(4)));
         let outer_ptr = nested[0].flinfo;
         let outer_oid = nested[0].oid;
@@ -581,9 +577,9 @@ mod tests {
 
         // 4. Direct recursion: each PL/pgSQL recursive invocation compiles/evaluates its own expression state,
         // yielding distinct flinfo pointers per recursion depth in strict LIFO order.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_fmgr_rec(3)")?;
-        let rec = read_fmgr_events(filename);
+        let rec = read_fmgr_events(&trace);
         assert_that!(rec, len(eq(6)));
         let r0 = rec[0].flinfo;
         let r1 = rec[1].flinfo;
@@ -640,9 +636,9 @@ mod tests {
              SET behavior.guc_param = 'sql_rec' AS $$ \
              SELECT CASE WHEN n <= 1 THEN 1 ELSE fn_fmgr_sql_rec(n - 1) + 1 END; $$;",
         )?;
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_fmgr_sql_rec(3)")?;
-        let sql_rec = read_fmgr_events(filename);
+        let sql_rec = read_fmgr_events(&trace);
         assert_that!(sql_rec, len(eq(6)));
         let s0 = sql_rec[0].flinfo;
         let s1 = sql_rec[1].flinfo;
@@ -696,8 +692,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn fmgr_hook_abort_and_subtransaction_exception_ordering() -> Result<()> {
-        let filename = "fmgr_abort_and_subxact";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE TEMP TABLE t_fmgr_err (value) AS VALUES (0); \
@@ -719,14 +714,14 @@ mod tests {
         )?;
 
         // 1. Unhandled runtime error: fmgr_hook(ABORT) runs during PG_CATCH unwinding before emit_log_hook(ERROR) and xact_callback(ABORT).
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("SELECT fn_fmgr_runtime_err()"),
             err(anything())
         );
         client.check_connection()?;
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")), // LOG: statement
                 eq(&("post_parse_analyze_hook", "start")),
@@ -758,11 +753,12 @@ mod tests {
         )?;
 
         // 2. Caller catches error from SET callee: fmgr_hook(ABORT) precedes subxact_callback(ABORT_SUB).
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query(
             "DO $$ BEGIN PERFORM fn_fmgr_runtime_err(); EXCEPTION WHEN division_by_zero THEN PERFORM 1; END $$",
         )?;
-        let caller_catches: Vec<_> = super::read_trace(filename)
+        let caller_catches: Vec<_> = trace
+            .read()
             .into_iter()
             .filter(|(h, _)| matches!(*h, "ProcessUtility_hook" | "subxact_callback" | "fmgr_hook"))
             .collect();
@@ -779,9 +775,10 @@ mod tests {
         )?;
 
         // 3. SET function catches its own inner error: subxact_callback(ABORT_SUB) fires while fmgr_hook is still active, followed by fmgr_hook(END).
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_fmgr_catches_inner()")?;
-        let self_catches: Vec<_> = super::read_trace(filename)
+        let self_catches: Vec<_> = trace
+            .read()
             .into_iter()
             .filter(|(h, _)| matches!(*h, "ExecutorRun_hook" | "subxact_callback" | "fmgr_hook"))
             .collect();
@@ -808,13 +805,13 @@ mod tests {
                  RETURN fn_fmgr_runtime_err(); \
              END; $$;",
         )?;
-        super::clear_trace(filename);
+        trace.clear();
         assert_that!(
             client.simple_query("SELECT fn_fmgr_outer_err()"),
             err(anything())
         );
         client.check_connection()?;
-        let nested_aborts = read_fmgr_events(filename);
+        let nested_aborts = read_fmgr_events(&trace);
         assert_that!(nested_aborts, len(eq(4)));
         let outer_ptr = nested_aborts[0].flinfo;
         let outer_oid = nested_aborts[0].oid;
@@ -855,8 +852,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn immutable_set_function_fires_fmgr_hook_during_planning() -> Result<()> {
-        let filename = "fmgr_immutable_planning";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE FUNCTION fn_fmgr_imm_set(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE \
@@ -865,13 +861,13 @@ mod tests {
                  RETURN x + 1; \
              END; $$;",
         )?;
-        super::clear_trace(filename);
+        trace.clear();
 
         client.simple_query("SELECT fn_fmgr_imm_set(1)")?;
 
         // Constant folding evaluates IMMUTABLE functions during planner_hook before ExecutorStart_hook.
         verify_that!(
-            super::read_trace(filename),
+            trace.read(),
             elements_are![
                 eq(&("emit_log_hook", "entry")),
                 eq(&("post_parse_analyze_hook", "start")),
@@ -904,9 +900,10 @@ mod tests {
     }
 
     fn read_executor_end_and_start_qds(
-        filename: &str,
+        trace: &super::Trace,
     ) -> Vec<(&'static str, &'static str, Option<&'static str>)> {
-        super::read_trace_rows(filename)
+        trace
+            .read_rows()
             .into_iter()
             .filter_map(|row| match (row.hook, row.phase) {
                 ("ExecutorStart_hook" | "ExecutorEnd_hook", "start") => {
@@ -922,8 +919,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn sql_vs_plpgsql_set_returning_functions_fmgr_hook_behavior() -> Result<()> {
-        let filename = "fmgr_srf_behavior";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE FUNCTION fn_fmgr_sql_srf() RETURNS SETOF int LANGUAGE sql \
@@ -940,9 +936,9 @@ mod tests {
         )?;
 
         // 1. SQL SRF in targetlist runs in value-per-call mode: 3 row calls + 1 final end-of-set call.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_fmgr_sql_srf()")?;
-        let full_srf = read_fmgr_events(filename);
+        let full_srf = read_fmgr_events(&trace);
         assert_that!(full_srf, len(eq(8)));
         let srf_ptr = full_srf[0].flinfo;
         verify_that!(
@@ -964,7 +960,7 @@ mod tests {
 
         // 2. SQL SRF with LIMIT 1: lazy-eval starts inner ExecutorStart inside fmgr_hook(START),
         // returns before postquel_end, and closes inner ExecutorEnd during outer ExecutorEnd outside fmgr_hook.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_fmgr_sql_srf() LIMIT 1")?;
 
         let mut expected = vec![
@@ -1029,9 +1025,9 @@ mod tests {
             ("xact_callback", "COMMIT"),
         ]);
 
-        verify_that!(super::read_trace(filename), container_eq(expected))?;
+        verify_that!(trace.read(), container_eq(expected))?;
 
-        let qd_events = read_executor_end_and_start_qds(filename);
+        let qd_events = read_executor_end_and_start_qds(&trace);
         assert_that!(qd_events, len(eq(6)));
         let qd_outer = qd_events[0].2.expect("outer qd");
         let qd_inner = qd_events[1].2.expect("inner qd");
@@ -1050,10 +1046,10 @@ mod tests {
         )?;
 
         // 3. PL/pgSQL SRF materializes its tuplestore in a single fmgr_hook(START)/(END) pair.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("SELECT fn_fmgr_plpgsql_srf()")?;
         verify_that!(
-            read_fmgr_events(filename),
+            read_fmgr_events(&trace),
             elements_are![
                 all!(
                     field!(FmgrEvent.phase, eq(&"START")),
@@ -1069,8 +1065,7 @@ mod tests {
 
     #[pgrx::pg_test]
     fn cursor_fetch_and_deferred_trigger_fmgr_hook_behavior() -> Result<()> {
-        let filename = "fmgr_cursor_and_deferred_trigger";
-        let mut client = super::setup_test(filename);
+        super::setup_test!(mut client, trace);
 
         client.simple_query(
             "CREATE FUNCTION fn_fmgr_cursor_val() RETURNS int LANGUAGE plpgsql \
@@ -1091,12 +1086,13 @@ mod tests {
         )?;
 
         // 1. Cursor: DECLARE runs ExecutorStart; each FETCH runs fmgr_hook(START/END) inside ProcessUtility -> ExecutorRun.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query(
             "BEGIN; DECLARE c CURSOR FOR SELECT fn_fmgr_cursor_val() FROM generate_series(1, 2); \
              FETCH 1 FROM c; FETCH 1 FROM c; CLOSE c; COMMIT;",
         )?;
-        let cursor_hooks: Vec<_> = super::read_trace(filename)
+        let cursor_hooks: Vec<_> = trace
+            .read()
             .into_iter()
             .filter(|(h, _)| {
                 matches!(
@@ -1149,11 +1145,12 @@ mod tests {
         )?;
 
         // 2. Deferred constraint trigger with SET: fmgr_hook runs after COMMIT's ProcessUtility_hook(end) and before PRE_COMMIT.
-        super::clear_trace(filename);
+        trace.clear();
         client.simple_query("BEGIN")?;
         client.simple_query("INSERT INTO t_fmgr_def_src VALUES (1)")?;
         client.simple_query("COMMIT")?;
-        let deferred_hooks: Vec<_> = super::read_trace(filename)
+        let deferred_hooks: Vec<_> = trace
+            .read()
             .into_iter()
             .filter(|(h, _)| {
                 matches!(
